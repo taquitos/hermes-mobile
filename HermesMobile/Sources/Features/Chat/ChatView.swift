@@ -6,6 +6,7 @@ import SwiftUI
 /// the composer. Streams over the gateway via `ChatFeature`.
 struct ChatView: View {
   @Bindable var store: StoreOf<ChatFeature>
+  @Dependency(FilePreviewClient.self) private var filePreview
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
@@ -292,6 +293,17 @@ struct ChatView: View {
     }
   }
 
+  /// Loads a `MEDIA:` image segment (a host path the phone can't read) over the gateway's
+  /// `GET /api/fs/read-data-url` — the same client the file-preview sheet uses, with the
+  /// chat's connection, stored session id and profile. Any failure (404 sandbox denial,
+  /// oversized file, non-image bytes) returns nil so the view keeps its fallback chip.
+  private func hostImageLoader(_ path: String) async -> UIImage? {
+    guard let read = try? await filePreview.readData(
+      store.state.connection, path, store.state.filePreviewSessionID, store.state.profileName)
+    else { return nil }
+    return UIImage(data: read.data)
+  }
+
   // Internal (not `private`) so snapshot tests can render a single transcript cell
   // deterministically — a full-device capture of a *streaming* row is flaky (the
   // spinner keeps animations alive while the collection view re-pins to bottom).
@@ -307,7 +319,10 @@ struct ChatView: View {
           copiedToken: store.recentlyCopiedToken,
           tokenPrefix: "\(row.id)",
           onCopyCode: { text, token in store.send(.copyCode(text: text, token: token)) },
-          attachmentImages: row.attachmentImages
+          attachmentImages: row.attachmentImages,
+          // `MEDIA:` image segments load over the gateway (the preview sheet's route);
+          // `MessageBubbleView` only ever renders this for assistant rows anyway.
+          loadHostImage: hostImageLoader
         )
         // The visible action row (#34): only under a COMPLETED final reply with real
         // text — hidden while streaming and on interim commentary (the reducer re-guards

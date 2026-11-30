@@ -17,6 +17,9 @@ struct MarkdownText: View {
   /// Invoked with the block's raw text and its token when its copy button is tapped.
   /// When `nil`, no copy button is shown (e.g. previews/snapshots without a store).
   var onCopyCode: ((_ text: String, _ token: String) -> Void)?
+  /// Loads a host-path image segment (the `MEDIA:` shape) over the gateway; forwarded to
+  /// `MarkdownImageView`. `nil` leaves those segments on the fallback chip.
+  var loadHostImage: ((_ path: String) async -> UIImage?)?
 
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -25,7 +28,7 @@ struct MarkdownText: View {
         case let .prose(value):
           prose(value)
         case let .image(url, alt):
-          MarkdownImageView(url: url, alt: alt)
+          MarkdownImageView(url: url, alt: alt, loadHostPath: loadHostImage)
         case let .heading(level, value):
           heading(level: level, text: value)
         case let .blockquote(value):
@@ -164,12 +167,17 @@ struct MarkdownText: View {
 }
 
 /// A standalone image segment (#image): renders inline over http(s) via `AsyncImage`,
-/// or decodes a `data:` URL (the shape the gateway substitutes for `MEDIA:` paths, which
-/// the phone can't read from the server's disk) into a `UIImage`. Falls back to the alt
-/// text / a small label when nothing loads, so a broken reference never collapses the row.
+/// or decodes a `data:` URL into a `UIImage`. A HOST path (the `MEDIA:` shape — the phone
+/// can't read the server's disk) is fetched on demand through `loadHostPath`, which ChatView
+/// wires to `FilePreviewClient.readData` (`GET /api/fs/read-data-url`, the same route the
+/// file-preview sheet uses). Falls back to the alt text / a small label when nothing loads,
+/// so a broken reference never collapses the row.
 struct MarkdownImageView: View {
   let url: String
   let alt: String
+  /// Loads a host-path image (`/abs/x.png`, `~/x.png`) over the gateway. `nil` (previews,
+  /// snapshots without a store) keeps the fallback chip — the pre-loader behavior.
+  var loadHostPath: ((_ path: String) async -> UIImage?)?
 
   @State private var decoded: UIImage?
   @Environment(\.openURL) private var openURL
@@ -194,9 +202,28 @@ struct MarkdownImageView: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .clipShape(.rect(cornerRadius: 12))
     .contentShape(.rect)
-    .onTapGesture { if let remote = URL(string: url), url.hasPrefix("http") { openURL(remote) } }
-    .task(id: url) { decoded = Self.decodeDataURL(url) }
+    .onTapGesture {
+      if let remote = URL(string: url), url.hasPrefix("http") {
+        openURL(remote)
+      } else if Self.isHostPath(url) {
+        // Reuse the file-reference routing: a tap on a host-path image opens the SAME
+        // preview sheet a tapped `MEDIA:` filename in prose does (ChatView's openURL hook).
+        openURL(FileReference.url(for: url))
+      }
+    }
+    .task(id: url) {
+      decoded = Self.decodeDataURL(url)
+      if decoded == nil, Self.isHostPath(url), let loadHostPath {
+        decoded = await loadHostPath(url)
+      }
+    }
     .accessibilityLabel(alt.isEmpty ? "Image" : alt)
+  }
+
+  /// A path only the SERVER can read: an absolute host path or a `~` home path. Anything
+  /// else (`http:`, `data:`, relative text) is handled by the branches above.
+  static func isHostPath(_ raw: String) -> Bool {
+    raw.hasPrefix("/") || raw.hasPrefix("~/")
   }
 
   private var fallback: some View {

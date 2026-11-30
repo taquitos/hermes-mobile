@@ -796,6 +796,11 @@ public struct ChatFeature {
     /// until a brand-new chat's `session.create` resolves. Public (read-only) so the app
     /// target can mirror `fillLiveChat`'s marker construction (demo mode).
     public var sessionKey: String? { storedSessionID ?? liveSessionID }
+    /// The session id the `/api/fs/*` preview routes accept — STORED ids only, a live-only
+    /// handle 404s. Public (read-only) so the app target's inline `MEDIA:` image loader can
+    /// pass exactly what `fileReferenceTapped` hands `FilePreviewFeature`; nil on a
+    /// brand-new chat, where the server has no row yet and the load falls back to the chip.
+    public var filePreviewSessionID: String? { storedSessionID }
     var streamingRowID: ChatRow.ID?
     /// The open reasoning burst reasoning deltas append to — only while it is still the LAST
     /// row; anything appended after it ends the burst.

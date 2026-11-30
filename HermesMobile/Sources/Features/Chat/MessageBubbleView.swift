@@ -12,6 +12,9 @@ struct MessageBubbleView: View {
   var onCopyCode: ((_ text: String, _ token: String) -> Void)?
   /// Raw bytes of images the user attached to this message (#8), shown as thumbnails.
   var attachmentImages: [Data] = []
+  /// Loads a host-path image segment (the `MEDIA:` shape) over the gateway; forwarded to
+  /// `MarkdownText` → `MarkdownImageView`. `nil` keeps the fallback chip.
+  var loadHostImage: ((_ path: String) async -> UIImage?)? = nil
 
   var body: some View {
     HStack(alignment: .top) {
@@ -26,7 +29,8 @@ struct MessageBubbleView: View {
               text: text,
               copiedToken: copiedToken,
               tokenPrefix: tokenPrefix,
-              onCopyCode: onCopyCode
+              onCopyCode: onCopyCode,
+              loadHostImage: loadHostImage
             )
             .frame(maxWidth: .infinity, alignment: .leading)
           } else {

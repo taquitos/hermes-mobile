@@ -84,8 +84,8 @@ bullets below are the compressed rules.
   View disappearance is `AppFeature.chatViewDisappeared`, handled AFTER the pop
   animation, never at `.popFrom` time. A slot with `hasQueuedWork` stays alive.
 - **"Detached" means `isChatDetached` = `layout == .compact && path.isEmpty` (#80)** —
-  never a bare `path.isEmpty`. `.regular` needs a regular size class AND the pad idiom (a
-  Max iPhone in landscape stays on the stack; Slide Over does too), reported via
+  never a bare `path.isEmpty`. `.regular` needs regular horizontal AND vertical size classes
+  (iPad and open iPhone Duo; a landscape Max or narrow window stays on the stack), reported via
   `layoutChanged` and set FIRST so the column-move `chatViewDisappeared` is a no-op. The
   `ChatScreen` marker is COMPACT-ONLY: in regular the slot IS the `NavigationSplitView`
   detail, the path stays empty, and the chat is never detached (no pop/turn-end teardown).
@@ -138,7 +138,10 @@ bullets below are the compressed rules.
   never onboarding (#62)**: only 401/403 falls back to onboarding (`State(recovering:token:)`:
   auto-probing Server step, token prefilled); everything else (incl. `RESTError.offline`)
   populates `connectionFailed`. `ConnectionFailedFeature.isRetryable` is the ONE routing
-  rule. Launch path only; a foreground re-probe supersedes an in-flight one.
+  rule. Launch path only; a foreground re-probe supersedes an in-flight one. The probe
+  (`validateConnection`) and the gateway stream report failures as secret-free
+  `ConnectionDiagnostics` lines (step + URLError code / HTTP status / close code — never a URL,
+  which carries `?token=`): retry-screen Details + `connect.failed` log entries (#193).
 
 ## Transcript & chat UI
 
@@ -177,7 +180,10 @@ bullets below are the compressed rules.
   fold change nor the snapped start moving reads as a reset. Stick-to-bottom is
   renderer-local, not reducer state; pure scroll-math helpers stay outside the
   `#if canImport(UIKit)` guard. No diff apply on an unmeasurable view (#128): gated by
-  `TranscriptScrollMath.canApplySnapshot`, latest deferred (`docs/features/tool-calls.md`).
+  `TranscriptScrollMath.canApplySnapshot`, latest deferred. Every cell is configured by
+  `TranscriptLayout.cellConfiguration` (#191): `TranscriptCellLayout` measures no narrower than
+  the narrowest row and reports a finite, capped size — UIKit crashes on a too-tall fitting
+  size, not only NaN (`docs/features/tool-calls.md`).
 - **The empty-chat hero swaps the transcript REGION on `ChatFeature.State.showsEmptyHero`**
   (#80) — a HermesKit predicate (`transcript.isEmpty && !isSending && streamingRowID == nil
   && (storedSessionID == nil || hasHydrated)`), never view-derived. `hasHydrated` is set on
@@ -186,7 +192,9 @@ bullets below are the compressed rules.
 - **The chat column is capped at `ChatLayout.readableMaxWidth` (760) on the OUTER
   container only** — `.frame(maxWidth:)` + `.frame(maxWidth: .infinity)` on `ChatView`'s
   outer `VStack`; phone widths are below it (compact unchanged); never on table cells
-  (`CappedWidthLayout` rule stands). Measured in `ChatColumnLayoutTests`.
+  (`CappedWidthLayout` rule stands). The column must never be WIDER than the window (#191): no
+  rigid row in it (the composer toolbar's layout reports its offered width). Measured in
+  `ChatColumnLayoutTests`.
 - **Markdown & tables**: block classification in `MarkdownSegment`, rendered by
   `MarkdownText`; only USER messages get a bubble; wide tables PAN in
   `MarkdownTableView` (direction-aware fade), cells capped by `CappedWidthLayout` —

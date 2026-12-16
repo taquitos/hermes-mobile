@@ -17,6 +17,11 @@ struct MarkdownText: View {
   /// Invoked with the block's raw text and its token when its copy button is tapped.
   /// When `nil`, no copy button is shown (e.g. previews/snapshots without a store).
   var onCopyCode: ((_ text: String, _ token: String) -> Void)?
+  /// Invoked with the selected passage when the user picks "Quote" in a prose block's
+  /// selection menu (→ `ChatFeature.quoteText`). Only prose (`SelectableText`) offers it —
+  /// headings, blockquotes, tables and code blocks do not; the action bar's whole-reply
+  /// Quote covers them. When `nil`, no Quote item is shown.
+  var onQuote: ((String) -> Void)?
   /// Loads a host-path image segment (the `MEDIA:` shape) over the gateway; forwarded to
   /// `MarkdownImageView`. `nil` leaves those segments on the fallback chip.
   var loadHostImage: ((_ path: String) async -> UIImage?)?
@@ -63,7 +68,7 @@ struct MarkdownText: View {
   /// drag-selects any range across the whole block (not just a single line). See
   /// `SelectableText`. List bullets and inline Markdown are baked into the attributed text.
   private func prose(_ value: String) -> some View {
-    SelectableText(attributed: ProseAttributedBuilder.make(value))
+    SelectableText(attributed: ProseAttributedBuilder.make(value), onQuote: onQuote)
       .frame(maxWidth: .infinity, alignment: .leading)
   }
 

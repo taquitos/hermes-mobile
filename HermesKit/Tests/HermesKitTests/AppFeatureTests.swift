@@ -227,7 +227,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       // A brand-new chat has no session key yet — the marker resolves later.
       $0.path.append(ChatScreen.State(sessionKey: nil))
     }
@@ -243,7 +243,7 @@ struct AppFeatureTests {
     await store.send(.home(.delegate(.createSession(initialComposerText: PushSetup.installPrompt)))) {
       $0.liveChat = ChatFeature.State(
         connection: self.connection, profileName: nil, composerText: PushSetup.installPrompt
-      )
+      ).requestingComposerFocus()
       $0.path.append(ChatScreen.State(sessionKey: nil))
     }
   }
@@ -259,7 +259,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.path.append(ChatScreen.State(sessionKey: nil))
     }
     await store.receive(\.home.selectTab, .sessions) {
@@ -321,7 +321,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: "work", composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: "work", composerText: "").requestingComposerFocus()
       $0.path.append(ChatScreen.State(sessionKey: nil))
     }
   }
@@ -360,6 +360,81 @@ struct AppFeatureTests {
       $0.liveChat = nil
     }
     #expect(store.state.path.isEmpty)
+  }
+
+  // #213's idle back-out (no row, no glow) is `PristineNewChatBackOutTests`.
+
+  /// r11: opening a new chat and leaving it untouched never creates a server session — the
+  /// socket connects and reaches `.ready`, the only RPC is the session-less `commands.catalog`,
+  /// and the pop tears the slot down without a `session.create`.
+  @Test func untouchedNewChatOpenedThenLeftSendsNoSessionCreate() async {
+    let calls = LockIsolated<[(method: String, params: JSONValue)]>([])
+    let store = TestStore(
+      initialState: AppFeature.State(home: SessionListFeature.State(connection: connection))
+    ) {
+      AppFeature()
+    } withDependencies: {
+      $0.continuousClock = TestClock()
+      $0.chatSnapshot = .inMemory()
+      $0.date = .constant(Date(timeIntervalSince1970: 0))
+      $0.uuid = .incrementing
+      $0.hermesGateway.connect = { @Sendable _, _ in AsyncStream { $0.yield(GatewayFrame(.ready)) } }
+      $0.hermesGateway.send = { @Sendable method, params in
+        calls.withValue { $0.append((method, params)) }
+        return .object([
+          "session_id": .string("live-new"),
+          "stored_session_id": .string("20260610_new"),
+        ])
+      }
+    }
+    store.exhaustivity = .off(showSkippedAssertions: false)
+
+    await store.send(.home(.delegate(.createSession(initialComposerText: nil))))
+    await store.send(.liveChat(.task))
+    await store.receive(\.liveChat.gatewayFrame)
+    #expect(store.state.liveChat?.status == .ready)
+    #expect(store.state.liveChat?.liveSessionID == nil)
+
+    await store.send(.path(.popFrom(id: store.state.path.ids.last!)))
+    await store.send(.chatViewDisappeared)
+    await store.receive(\.clearLiveChat)
+    await store.skipInFlightEffects(strict: false)
+    #expect(store.state.liveChat == nil)
+    #expect(!calls.value.map(\.method).contains("session.create"))
+    #expect(calls.value.allSatisfy { $0.method == "commands.catalog" && $0.params["session_id"] == nil })
+  }
+
+  /// #213 counterpart: once the first prompt starts a turn the list is told it is running, and
+  /// popping keeps the slot alive (no teardown while running).
+  @Test func backingOutOfPromptedNewChatKeepsSlotAndSignalsRunning() async {
+    let store = TestStore(
+      initialState: AppFeature.State(home: SessionListFeature.State(connection: connection))
+    ) {
+      AppFeature()
+    } withDependencies: {
+      $0.continuousClock = TestClock()
+      $0.chatSnapshot = .inMemory()
+      $0.date = .constant(Date(timeIntervalSince1970: 0))
+      $0.uuid = .incrementing
+      $0.hermesGateway.connect = { @Sendable _, _ in AsyncStream { _ in } }
+      $0.hermesGateway.send = { @Sendable _, _ in .object([:]) }
+    }
+    store.exhaustivity = .off(showSkippedAssertions: false)
+
+    await store.send(.home(.delegate(.createSession(initialComposerText: nil))))
+    await store.send(.liveChat(.task))
+    await store.send(.liveChat(.sessionResult(.success(
+      SessionHandle(sessionID: "live-new", storedSessionID: "20260610_new")
+    ))))
+    await store.send(.liveChat(.gatewayEvent(.messageStart)))
+    await store.receive(\.liveChat.delegate.runningChanged)
+    await store.receive(\.home.setSessionRunning)
+
+    await store.send(.path(.popFrom(id: store.state.path.ids.last!)))
+    await store.send(.chatViewDisappeared)
+    await store.receive(\.liveChat.viewDisappeared)
+    #expect(store.state.liveChat != nil, "a running turn keeps the slot across the pop")
+    await store.send(.liveChat(.teardown))
   }
 
   /// An idle pop with queued prompts waiting (#66) keeps the slot like a running turn
@@ -1930,7 +2005,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.path.append(ChatScreen.State(sessionKey: nil))
     }
   }
@@ -3595,7 +3670,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.launchIntentReceived(.newChat)) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
   }
@@ -3615,7 +3690,7 @@ struct AppFeatureTests {
     await store.send(.launchIntentReceived(.newChat)) {
       $0.home?.renamingID = nil
       $0.home?.renameDraft = ""
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
     await store.receive(\.home.selectTab, .sessions) {
@@ -3775,7 +3850,7 @@ struct AppFeatureTests {
     await store.send(.onboarding(.delegate(.connected(connection)))) {
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.slotGeneration = 1
     }
     #expect(store.state.path.isEmpty)
@@ -3899,7 +3974,7 @@ struct AppFeatureTests {
       $0.autoConnecting = false
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
     }
     #expect(store.state.path.count == 1)
     #expect(store.state.path.last?.sessionKey == nil)
@@ -4126,7 +4201,7 @@ struct AppFeatureTests {
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
       $0.pendingPushTapServerURL = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
   }
@@ -4157,7 +4232,7 @@ struct AppFeatureTests {
       $0.pendingLaunchIntent = nil
       $0.pendingPushTapServerURL = nil
       $0.pendingApprovalSessionIDs = []
-      $0.liveChat = ChatFeature.State(connection: other, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: other, profileName: nil, composerText: "").requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
     await store.finish()
@@ -4404,6 +4479,98 @@ struct AppFeatureTests {
         details: "GET /api/sessions: URLError -1009 notConnectedToInternet"
       )
     }
+  }
+
+  /// #205: a -1009 launch failure on a satisfied network path is the phone being online and
+  /// iOS blocking the request. It still routes as `.offline` (the retry screen), but the
+  /// screen is seeded with the flag and BOTH Details and the `connect.failed` line carry the
+  /// suffix — the refine runs before the log call.
+  @Test func autoConnectOfflineOnASatisfiedPathIsFlaggedAndLogged() async {
+    let logged = LockIsolated<[String]>([])
+    let store = TestStore(initialState: AppFeature.State()) {
+      AppFeature()
+    } withDependencies: {
+      $0.keychain.loadSession = { @Sendable _ in .token("tok") }
+      $0.preferences.loadServerURL = { "http://hermes.example.com" }
+      $0.hermesREST.validateConnection = { @Sendable _ in
+        throw URLError(.notConnectedToInternet)
+      }
+      $0.networkPath.isSatisfied = { true }
+      $0.debugLog.note = { @Sendable type, summary in logged.withValue { $0.append("\(type) \(summary)") } }
+    }
+
+    let detail = "GET /api/sessions: URLError -1009 notConnectedToInternet (network path satisfied)"
+    await store.send(.task) {
+      $0.didRunLaunchProbe = true
+      $0.autoConnecting = true
+    }
+    await store.receive(\.autoConnectFailed) {
+      $0.autoConnecting = false
+      $0.connectionFailed = ConnectionFailedFeature.State(
+        connection: ServerConnection(baseURL: URL(string: "http://hermes.example.com")!, token: "tok"),
+        reason: .offline, details: detail, networkPathSatisfied: true
+      )
+    }
+    #expect(store.state.connectionFailed?.networkPathSatisfied == true)
+    #expect(logged.value == ["connect.failed \(detail)"])
+  }
+
+  /// The same failure on an unsatisfied path stays exactly as today: no flag, no suffix.
+  @Test func autoConnectOfflineOnAnUnsatisfiedPathStaysAsToday() async {
+    let logged = LockIsolated<[String]>([])
+    let store = TestStore(initialState: AppFeature.State()) {
+      AppFeature()
+    } withDependencies: {
+      $0.keychain.loadSession = { @Sendable _ in .token("tok") }
+      $0.preferences.loadServerURL = { "http://mac.tailnet:9119" }
+      $0.hermesREST.validateConnection = { @Sendable _ in
+        throw URLError(.notConnectedToInternet)
+      }
+      $0.networkPath.isSatisfied = { false }
+      $0.debugLog.note = { @Sendable type, summary in logged.withValue { $0.append("\(type) \(summary)") } }
+    }
+
+    let detail = "GET /api/sessions: URLError -1009 notConnectedToInternet"
+    await store.send(.task) {
+      $0.didRunLaunchProbe = true
+      $0.autoConnecting = true
+    }
+    await store.receive(\.autoConnectFailed) {
+      $0.autoConnecting = false
+      $0.connectionFailed = ConnectionFailedFeature.State(
+        connection: self.connection, reason: .offline, details: detail
+      )
+    }
+    #expect(logged.value == ["connect.failed \(detail)"])
+  }
+
+  /// A non-offline launch failure never reads the path, even when it would be satisfied.
+  @Test func autoConnectNonOfflineFailureNeverQueriesThePath() async {
+    let pathQueries = LockIsolated(0)
+    let store = TestStore(initialState: AppFeature.State()) {
+      AppFeature()
+    } withDependencies: {
+      $0.keychain.loadSession = { @Sendable _ in .token("tok") }
+      $0.preferences.loadServerURL = { "http://mac.tailnet:9119" }
+      $0.hermesREST.validateConnection = { @Sendable _ in throw URLError(.timedOut) }
+      $0.networkPath.isSatisfied = {
+        pathQueries.withValue { $0 += 1 }
+        return true
+      }
+    }
+
+    await store.send(.task) {
+      $0.didRunLaunchProbe = true
+      $0.autoConnecting = true
+    }
+    await store.receive(\.autoConnectFailed) {
+      $0.autoConnecting = false
+      $0.connectionFailed = ConnectionFailedFeature.State(
+        connection: self.connection, reason: .unreachable,
+        details: "GET /api/sessions: URLError -1001 timedOut"
+      )
+    }
+    #expect(pathQueries.value == 0)
   }
 
   /// A re-sent `.task` while the retry screen is up must NOT start a second launch probe —
@@ -5299,9 +5466,11 @@ struct AppFeatureTests {
     await store.send(.home(.delegate(.createSession(initialComposerText: nil))))
     await store.receive(\.liveChat.teardown)
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: "default", composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: "default", composerText: "").requestingComposerFocus()
     }
-    await store.send(.liveChat(.teardown))
+    await store.send(.liveChat(.teardown)) {
+      $0.liveChat?.composerFocusRequest = nil
+    }
   }
 
   /// "New session" over an UNPROMPTED new chat (connected but never prompted): the composer
@@ -5326,6 +5495,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
+      $0.liveChat?.requestComposerFocus()
       $0.liveChat?.composerText = ""
       $0.liveChat?.attachments = []
     }
@@ -5349,6 +5519,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: PushSetup.installPrompt)))) {
+      $0.liveChat?.requestComposerFocus()
       $0.liveChat?.composerText = PushSetup.installPrompt
     }
   }
@@ -5366,6 +5537,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
+      $0.liveChat?.requestComposerFocus()
       $0.liveChat?.composerText = ""
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
@@ -5389,6 +5561,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
+      $0.liveChat?.requestComposerFocus()
       $0.liveChat?.composerText = ""
     }
     #expect(store.state.liveChat?.connection == freshCookieConnection(username: "alice"))
@@ -5421,7 +5594,7 @@ struct AppFeatureTests {
       $0.liveChat = nil
     }
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: "work", composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: "work", composerText: "").requestingComposerFocus()
       $0.slotGeneration = 1
     }
     // Regular: the parent dials the replacement.
@@ -5430,7 +5603,9 @@ struct AppFeatureTests {
       $0.liveChat?.hasStarted = true
     }
     #expect(store.state.path.isEmpty)
-    await store.send(.liveChat(.teardown))
+    await store.send(.liveChat(.teardown)) {
+      $0.liveChat?.composerFocusRequest = nil
+    }
   }
 
   /// The seat's `session.create` handshake writes a `stored_session_id` seconds after it is
@@ -5451,6 +5626,7 @@ struct AppFeatureTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
+      $0.liveChat?.requestComposerFocus()
       $0.liveChat?.composerText = ""
     }
     #expect(store.state.liveChat?.liveSessionID == "live-new", "the live session survives")
@@ -5483,7 +5659,7 @@ struct AppFeatureTests {
       $0.liveChat = nil
     }
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.slotGeneration = 1
     }
     await store.receive(\.liveChat.task) {
@@ -5491,7 +5667,9 @@ struct AppFeatureTests {
       $0.liveChat?.hasStarted = true
     }
     #expect(store.state.liveChat?.pendingPasteCount == 0, "the pending paste can no longer land")
-    await store.send(.liveChat(.teardown))
+    await store.send(.liveChat(.teardown)) {
+      $0.liveChat?.composerFocusRequest = nil
+    }
   }
 
   /// Same for voice: a recording (or its transcription) in flight outlives a draft reset —
@@ -5524,7 +5702,7 @@ struct AppFeatureTests {
       $0.liveChat = nil
     }
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.slotGeneration = 1
     }
     await store.receive(\.liveChat.task) {
@@ -5532,7 +5710,9 @@ struct AppFeatureTests {
       $0.liveChat?.hasStarted = true
     }
     #expect(store.state.liveChat?.recording == .idle)
-    await store.send(.liveChat(.teardown))
+    await store.send(.liveChat(.teardown)) {
+      $0.liveChat?.composerFocusRequest = nil
+    }
   }
 
   /// A seat whose `session.create` FAILED looks unprompted but is unusable: no live session,
@@ -5564,7 +5744,7 @@ struct AppFeatureTests {
       $0.liveChat = nil
     }
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.slotGeneration = 1
     }
     await store.receive(\.liveChat.task) {
@@ -5573,7 +5753,9 @@ struct AppFeatureTests {
     }
     #expect(store.state.liveChat?.errorBanner == nil, "the failure is gone with the dead seat")
     #expect(store.state.liveChat?.hasRequestedSession == false, "the replacement dials again")
-    await store.send(.liveChat(.teardown))
+    await store.send(.liveChat(.teardown)) {
+      $0.liveChat?.composerFocusRequest = nil
+    }
   }
 
   /// "New session" over a NON-empty chat (a resumed session on screen) tears it down and
@@ -5600,7 +5782,7 @@ struct AppFeatureTests {
       $0.liveChat = nil
     }
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").requestingComposerFocus()
       $0.slotGeneration = 1
     }
     // Regular: the parent dials the replacement.
@@ -5609,7 +5791,9 @@ struct AppFeatureTests {
       $0.liveChat?.hasStarted = true
     }
     #expect(store.state.path.isEmpty)
-    await store.send(.liveChat(.teardown))
+    await store.send(.liveChat(.teardown)) {
+      $0.liveChat?.composerFocusRequest = nil
+    }
   }
 
   /// Opening a session in regular over the seated unprompted new chat replaces it through the
@@ -5753,13 +5937,13 @@ struct AppFeatureTests {
     #expect(store.state.liveChat?.isUnpromptedNewChat == true)
   }
 
-  /// ACCEPTED COST of the always-seated detail column (see `docs/features/ipad-layout.md`):
-  /// the reducer-side dial takes the seat's socket to `.ready`, where `ChatFeature`'s
-  /// no-stored-id branch sends a `session.create` — a server-side handle nobody asked for.
-  /// It is deliberate: the created session gets no DB row until its first prompt, so an
-  /// abandoned seat never reaches the session list.
-  @Test func regularSeatRefillCreatesServerSessionWithoutUserAction() async {
+  /// The always-seated detail column (see `docs/features/ipad-layout.md`): the reducer-side
+  /// dial takes the seat's socket to `.ready`, and that is all — the seat's `session.create`
+  /// waits for its first send (r11), so a seat nobody typed into is never a session on the
+  /// agent. The only RPC is the session-less slash catalog.
+  @Test func regularSeatRefillCreatesNoServerSession() async {
     let methods = LockIsolated<[String]>([])
+    let params = LockIsolated<[JSONValue]>([])
     var chat = ChatFeature.State(connection: connection, resumeStoredID: "s1")
     chat.liveSessionID = "live1"
     let store = TestStore(
@@ -5777,8 +5961,9 @@ struct AppFeatureTests {
       $0.chatSnapshot = .inMemory()
       $0.date = .constant(Date(timeIntervalSince1970: 0))
       $0.hermesGateway.connect = { @Sendable _, _ in AsyncStream { $0.yield(GatewayFrame(.ready)) } }
-      $0.hermesGateway.send = { @Sendable method, _ in
+      $0.hermesGateway.send = { @Sendable method, sent in
         methods.withValue { $0.append(method) }
+        params.withValue { $0.append(sent) }
         return .object([
           "session_id": .string("seat-live"),
           "stored_session_id": .string("seat-stored"),
@@ -5795,10 +5980,12 @@ struct AppFeatureTests {
     // The reducer dials the replacement seat; nothing but the archive was ever tapped.
     await store.receive(\.liveChat.task)
     await store.receive(\.liveChat.gatewayFrame)
-    await store.receive(\.liveChat.sessionResult.success)
-    #expect(methods.value.contains("session.create"))
-    #expect(store.state.liveChat?.liveSessionID == "seat-live")
     await store.send(.liveChat(.teardown))
+    await store.finish()
+    #expect(store.state.liveChat?.status == .ready)
+    #expect(store.state.liveChat?.liveSessionID == nil)
+    #expect(methods.value.allSatisfy { $0 == "commands.catalog" })
+    #expect(params.value.allSatisfy { $0["session_id"] == nil })
   }
 
   /// The same archive in compact leaves the slot nil — the user is on the list, nothing

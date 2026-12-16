@@ -67,6 +67,10 @@ struct ChatView: View {
         // and the keyboard shrinks the very fixed region the card lives in, which is #65's own
         // root cause. Not a disable: the field stays live for a draft.
         blockingCardToken: store.pendingInteraction != nil ? store.pendingInteractionToken : nil,
+        // A deliberate new, empty chat raises the keyboard once (#187); the reducer gates it
+        // (pristine, no card) and the field reports back when it has acted.
+        focusRequestToken: store.composerFocusToken,
+        onFocusRequestHandled: { store.send(.composerFocusRequestHandled(token: $0)) },
         autoSpeak: store.autoSpeakReplies,
         showsAutoSpeak: store.ttsSupported,
         onModelTap: { store.send(.modelChipTapped) },
@@ -319,6 +323,10 @@ struct ChatView: View {
           copiedToken: store.recentlyCopiedToken,
           tokenPrefix: "\(row.id)",
           onCopyCode: { text, token in store.send(.copyCode(text: text, token: token)) },
+          // Selection Quote: agent prose of a turn's final reply only — never a user
+          // bubble or interim commentary.
+          onQuote: role == .assistant && isFinalReply
+            ? { text in store.send(.quoteText(text)) } : nil,
           attachmentImages: row.attachmentImages,
           // `MEDIA:` image segments load over the gateway (the preview sheet's route);
           // `MessageBubbleView` only ever renders this for assistant rows anyway.
@@ -333,6 +341,7 @@ struct ChatView: View {
             isCopied: store.recentlyCopiedToken == ChatFeature.rowCopyToken(row.id),
             isBranchDisabled: !store.canBranch,
             onCopy: { store.send(.copyRow(id: row.id)) },
+            onQuote: { store.send(.quoteRow(id: row.id)) },
             onBranch: { store.send(.branchFromMessage(id: row.id)) },
             // A State METHOD: the store's dynamic member lookup reaches properties only.
             readAloud: store.state.readAloudState(for: row.id),

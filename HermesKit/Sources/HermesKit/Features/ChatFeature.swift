@@ -34,10 +34,12 @@ public struct ChatFeature {
     public var connection: ServerConnection
     /// The profile this chat is scoped to, seeded from `SessionListFeature.State
     /// .scopedProfileName`: the literal selected name (including `"default"`, #114) whenever
-    /// the agent has the profiles API, threaded verbatim into `session.create`/
-    /// `session.resume` (incl. the #17 heal and branch create). `nil` means the profiles API is
-    /// unsupported (or not yet probed) — the `profile` param is omitted, so the server uses
-    /// its launch profile and requests stay byte-identical for single-profile agents.
+    /// the agent has the profiles API, threaded verbatim into `session.create` and every
+    /// session-scoped RPC (#212) — each built by `GatewayParams.session`, which adds `profile`
+    /// only on methods whose Hermes contract declares it (incl. the #17 heal's resume and replay,
+    /// and branch create). `nil` means the profiles API is unsupported (or not yet probed) —
+    /// the `profile` param is omitted, so the server uses its launch profile and requests stay
+    /// byte-identical for single-profile agents.
     public var profileName: String?
     public var title: String?
     public var transcript: IdentifiedArrayOf<ChatRow>
@@ -108,6 +110,9 @@ public struct ChatFeature {
     public mutating func present(_ interaction: PendingInteraction) {
       pendingInteraction = interaction
       pendingInteractionToken &+= 1
+      // A raised card wins over a pending new-chat focus (#187): the card is the focal point
+      // and the composer is about to resign anyway (`blockingCardToken`).
+      composerFocusRequest = nil
     }
     /// Open v7 server requests (`PendingServerRequest`), oldest first — the `open_requests`
     /// order. **While non-empty, its head IS the presented card** (raised through
@@ -121,6 +126,12 @@ public struct ChatFeature {
     /// confirms (`ok` / `expired`) so a failed answer leaves it answerable; this guards a
     /// second tap meanwhile from sending a second answer.
     var answeringServerRequestID: String?
+    /// The echo rows of legacy `approval.respond`s sent in this turn. Emptied by
+    /// `clearStalePrompts` (turn end, a `running == false` hydrate): the events that dismiss
+    /// a standing approval card. A failed respond re-raises its card (#204) only while its
+    /// row is still listed — never fenced on `isSending`, which a socket drop clears while
+    /// the turn, and its approval, may still be open.
+    var legacyApprovalAnswersThisTurn: Set<ChatRow.ID> = []
     /// The server request behind the presented card, if the card is one (`nil` for a legacy
     /// `*.request` card or the push-tap recovered approval).
     public var presentedServerRequest: PendingServerRequest? {
@@ -506,6 +517,8 @@ public struct ChatFeature {
       return hasContent
         && (isSending || slashExecInFlight)
         && liveSessionID != nil
+        // The first-send pipeline (r11) is sending THIS draft — never queue it a second time.
+        && firstSendPhase == nil
         && pendingInteraction == nil
         && !isBranching
         && pendingPasteCount == 0
@@ -551,11 +564,13 @@ public struct ChatFeature {
     /// policy reads this: filling a fresh chat over one that has never been prompted would
     /// tear down and redial a socket for an identical result, so it clears the composer
     /// draft instead — the draft and staged attachments are exactly what that no-op clears.
-    /// A connected-but-unprompted chat still qualifies: its `session.create` handshake holds
-    /// nothing worth keeping (the server creates the DB row lazily, on the first prompt).
-    /// That handshake is also why the test is `resumesStoredSession`, not
-    /// `storedSessionID == nil` — the handle carries a `stored_session_id` the moment the
-    /// socket is ready, so the id alone stops telling a fresh seat from a resumed session.
+    /// A connected-but-unprompted chat still qualifies: it has no server session at all — its
+    /// `session.create` handshake runs on the first send (r11) — and even one created early (a
+    /// chip tap the agent couldn't serve session-less, or a first send whose prompt then
+    /// failed) holds nothing worth keeping (the server creates the DB row lazily, on the first
+    /// prompt). That handshake is also why the test is `resumesStoredSession`, not
+    /// `storedSessionID == nil` — the handle carries a `stored_session_id`, so the id alone
+    /// stops telling a fresh seat from a resumed session.
     public var isUnpromptedNewChat: Bool {
       !resumesStoredSession && attachLiveSessionID == nil && branchSeed == nil
         && transcript.isEmpty && !isSending && !hasQueuedWork
@@ -595,7 +610,9 @@ public struct ChatFeature {
     /// cache has an empty transcript for the round-trip before history arrives; without
     /// the `hasHydrated` clause the hero would flash and be replaced by the history. A
     /// resumed session whose server history is genuinely empty shows the hero after the
-    /// hydrate (correct). A brand-new chat (`storedSessionID == nil`) shows it at once.
+    /// hydrate (correct). A brand-new chat (`storedSessionID == nil`) shows it at once, and
+    /// keeps it until the first send: its `session.create` handshake runs on that send (r11),
+    /// and when it lands `hasHydrated` is set so its `stored_session_id` can't hide the hero.
     /// Pure state — `CollectionTranscriptView` stays the only transcript renderer; the
     /// view swaps the region, it never derives this.
     public var showsEmptyHero: Bool {
@@ -720,6 +737,59 @@ public struct ChatFeature {
     /// `.liveSessionIDRefreshed` keeps it — upstream's `_resume_live_unpersisted` answers a
     /// still-live row-less session too.
     var awaitsFirstPersist: Bool
+
+    /// A model pick made before a new chat's first send (r11): there is no session to write it
+    /// to yet, so it is held here (the chip already shows it) and goes out through the normal
+    /// `selectModel` routing right after the first-send `session.create`. Per slot, never
+    /// persisted. Cleared when routed, never by a failed create (the retry still carries it).
+    var pendingModelPick: PendingModelPick?
+    /// The reasoning-effort counterpart of `pendingModelPick`, routed after the model.
+    var pendingReasoningPick: String?
+    /// Where the first-send pipeline (r11) stands, nil when none runs: `session.create` →
+    /// (a command-shaped draft with no catalog yet) `commands.catalog` → the pending model
+    /// write → the pending effort write → `submitDraft`. `isSending` holds the composer for the
+    /// whole run; this says which step's result advances it (`.firstSendAdvance`).
+    var firstSendPhase: FirstSendPhase?
+    /// The draft as it stood when Send was tapped on a new chat's first send (r11): the
+    /// composer stays editable while the session is created, so the pipeline submits THIS,
+    /// never a later read of the composer. Set with `firstSendPhase`, taken at the submit.
+    var firstSendDraft: FirstSendDraft?
+    /// What the user typed or attached while the first send ran (r11#04), held aside while the
+    /// saved draft occupies the composer for its submit; it comes back into the composer when
+    /// that submit clears it (or, merged with the draft, when the submit fails). Raw text.
+    var firstSendLateEdits: FirstSendLateEdits?
+
+    struct FirstSendLateEdits: Equatable, Sendable {
+      /// The saved draft's text, which the submit sends.
+      let sentText: String
+      let text: String
+      let attachments: [ComposerAttachment]
+    }
+    /// A chip-tap `session.create` is in flight (r11): the agent refused the session-less
+    /// `model.options`, so the picker needs a session before the first send.
+    var isCreatingPickerSession: Bool
+
+    struct PendingModelPick: Equatable, Sendable {
+      let model: String
+      let providerSlug: String?
+    }
+
+    struct FirstSendDraft: Equatable, Sendable {
+      let text: String
+      let attachments: [ComposerAttachment]
+    }
+
+    enum FirstSendPhase: Equatable, Sendable {
+      case creating, loadingCatalog, applyingModel, applyingReasoning
+    }
+
+    /// A new plain chat that is connected but has no server session yet (r11): the
+    /// `session.create` waits for the first send (or a chip tap the agent can't serve
+    /// session-less). `isUnpromptedNewChat` excludes a resumed session, an attached branch and
+    /// a standing branch seed, so each of those still needs a live id to send.
+    public var needsFirstCreate: Bool {
+      status == .ready && liveSessionID == nil && isUnpromptedNewChat
+    }
 
     /// What the #17 heal needs to obtain a fresh live id, captured once per outbound op so
     /// every heal call site applies the same rules: an unpersisted branch (#34) hides its
@@ -854,6 +924,48 @@ public struct ChatFeature {
     /// starts recording only from `.idle`.
     /// Per-slot, unpersisted.
     var pendingLaunchAction: LaunchAction?
+    /// One-shot "focus the composer" request (#187), set only when the user deliberately
+    /// starts a new, empty chat (`AppFeature.reduceCreateSession(focusesComposer: true)`):
+    /// the "New session" button and a plain new-chat App Intent. Never set by opening a
+    /// session, a push tap, a widget `.openSession`, or any regular-width detail seat.
+    /// Cleared by ``present(_:)`` (a raised card wins), by `.teardown`, and by the view's
+    /// `composerFocusRequestHandled(token:)` report for the matching value. Values come from
+    /// ``composerFocusRequestSerial`` so a repeat request never reuses one the view has
+    /// already acted on. Per-slot, unpersisted. The view reads ``composerFocusToken`` only.
+    ///
+    /// Quoting an agent reply into the composer (`.quoteText` / `.quoteRow`) raises the same
+    /// request with ``ComposerFocusReason/quote`` — see ``composerFocusReason``.
+    public internal(set) var composerFocusRequest: Int?
+    /// The counter behind ``composerFocusRequest``: bumped by every request, never reset.
+    var composerFocusRequestSerial: Int
+    /// Where the pending ``composerFocusRequest`` came from; decides which check
+    /// ``composerFocusToken`` applies. Meaningless while the request is `nil`.
+    var composerFocusReason: ComposerFocusReason
+    /// Why the composer was asked to take focus.
+    enum ComposerFocusReason: Equatable, Sendable {
+      /// A deliberate new, empty chat (#187) — focuses only while still pristine.
+      case newChat
+      /// A quote just landed in the draft — focuses whatever the draft holds.
+      case quote
+    }
+    /// Ask the composer to take focus once, with a value it has not seen before.
+    mutating func requestComposerFocus(for reason: ComposerFocusReason = .newChat) {
+      composerFocusRequestSerial &+= 1
+      composerFocusRequest = composerFocusRequestSerial
+      composerFocusReason = reason
+    }
+    /// What the composer acts on, else `nil`. Never while a blocking card stands. A new-chat
+    /// request (#187) counts only while the chat is still a pristine new chat — a prefilled
+    /// chat (push "Ask agent") is not pristine, so it never focuses. A quote request counts
+    /// on any chat: the draft it just filled is the reason to focus.
+    public var composerFocusToken: Int? {
+      guard pendingInteraction == nil else { return nil }
+      switch composerFocusReason {
+      case .newChat: guard isPristineNewChat else { return nil }
+      case .quote: break
+      }
+      return composerFocusRequest
+    }
     /// Set when the gated session died (`.authExpired`): reconnect backoff is paused and the
     /// trailing `.gatewayClosed` (the finished stream) is ignored until re-auth resumes us.
     var awaitingReauth: Bool
@@ -951,6 +1063,12 @@ public struct ChatFeature {
       self.attachLiveSessionID = nil
       self.branchSeed = nil
       self.awaitsFirstPersist = false
+      self.pendingModelPick = nil
+      self.pendingReasoningPick = nil
+      self.firstSendPhase = nil
+      self.firstSendDraft = nil
+      self.firstSendLateEdits = nil
+      self.isCreatingPickerSession = false
       self.hasReplayedBranchSeed = false
       self.pendingBranchSeed = nil
       self.streamingRowID = nil
@@ -966,6 +1084,9 @@ public struct ChatFeature {
       self.hasRequestedSession = false
       self.hasStarted = false
       self.pendingLaunchAction = nil
+      self.composerFocusRequest = nil
+      self.composerFocusRequestSerial = 0
+      self.composerFocusReason = .newChat
       self.awaitingReauth = false
       self.hydrateRetriedAfterTimeout = false
       self.hasHydrated = false
@@ -1145,7 +1266,12 @@ public struct ChatFeature {
         // not-found starts the recovery, before the probe's result is even awaited, so a
         // concurrent submit can't race the reducer's own recovery with an independent
         // self-heal `session.create` (two live sessions born from one seed).
-        && liveSessionID != nil
+        // The ONE exception is `needsFirstCreate` (r11): a new plain chat creates its session
+        // on this send. A branch (attached or seeded) or a resumed chat never qualifies, so the
+        // race above stays closed.
+        && (liveSessionID != nil || (needsFirstCreate && !isCreatingPickerSession))
+        // The first-send pipeline (r11) owns this draft until it submits or stops.
+        && firstSendPhase == nil
         && pendingInteraction == nil
         // The visible send button becomes the interrupt button mid-turn, so this is
         // defence-in-depth against a `.composerSubmitted` that races the swap (a tap already
@@ -1279,6 +1405,17 @@ public struct ChatFeature {
     /// handler with `.foreground`.
     case reattached
     case sessionResult(Result<SessionHandle, GatewayError>)
+    /// The `session.create` a new chat's first send runs (r11, `needsFirstCreate`). Success
+    /// does the `.sessionResult` bookkeeping, then walks the rest of the first-send pipeline
+    /// (`firstSendPhase`); a failure banners and keeps the draft.
+    case firstSendCreated(Result<SessionHandle, GatewayError>)
+    /// A first-send step finished (the catalog fetch, or a pending model / effort write that
+    /// the server accepted): run the next one, ending in `submitDraft`.
+    case firstSendAdvance
+    /// The `session.create` a model-chip tap runs when the agent refused the session-less
+    /// `model.options` (r11). Success does the `.sessionResult` bookkeeping and reloads the
+    /// picker with the new id.
+    case pickerSessionCreated(Result<SessionHandle, GatewayError>)
     /// Result of the `session.resume` hydration call — the server-authoritative
     /// re-hydration payload (messages + info + running + inflight). (The associated
     /// `ActivateResponse` type keeps its name; the RPC used is `session.resume`.)
@@ -1322,9 +1459,9 @@ public struct ChatFeature {
     /// after a cancel or hydrate replaced the card never answers its successor.
     case respondToApproval(token: Int, approve: Bool, all: Bool)
     /// Outcome of the LEGACY `approval.respond`. `resolved == 0` patches the optimistic row
-    /// to "Already handled elsewhere"; `nil` surfaces a send failure. Successful answers
-    /// need no action: the optimistic row is already correct.
-    case approvalRespondResult(rowID: ChatRow.ID, resolved: Int?)
+    /// to "Already handled elsewhere". Successful answers need no action (the optimistic row
+    /// is already correct); a throw is `legacyRespondFailed`.
+    case approvalRespondResult(rowID: ChatRow.ID, resolved: Int)
     /// Outcome of a v7 `request.answer {id, result}`: `.ok` → the entry leaves the queue
     /// with the `echo` row; `.expired` → it leaves with "Already handled elsewhere"; a
     /// failure → `errorBanner`, and the card stays (the request is still open server-side).
@@ -1338,9 +1475,10 @@ public struct ChatFeature {
     /// Skip the whole clarify card: v0.21.6+ `{}` (cancel all), intermediate single
     /// `{answer: ""}`, legacy an empty `clarify.respond`.
     case skipClarify(token: Int)
-    /// A legacy `*.respond` send threw: patch its optimistic echo row to "Failed to send"
-    /// and banner (the card is already gone — the legacy path is optimistic).
-    case legacyRespondFailed(rowID: ChatRow.ID, banner: String)
+    /// A legacy `*.respond` send threw: patch its optimistic echo row to "Failed to send",
+    /// banner, and re-raise the `interaction` it answered so it can be answered again (#204;
+    /// the legacy path is optimistic, so the card went before the send).
+    case legacyRespondFailed(rowID: ChatRow.ID, interaction: PendingInteraction, banner: String)
     /// Answer the presented sudo / secret card with the typed value: v7 →
     /// `request.answer {value}`; legacy → `sudo.respond {password}` / `secret.respond
     /// {value}`. The value is never stored, logged or echoed into the transcript.
@@ -1349,6 +1487,12 @@ public struct ChatFeature {
     /// an empty value.
     case skipSecret(token: Int)
     case copyRow(id: ChatRow.ID)
+    /// Quote a passage the user selected in agent prose into the composer as a Markdown
+    /// blockquote (`QuoteComposer`), then ask the composer to take focus. Blank text is a no-op.
+    case quoteText(String)
+    /// Quote a whole reply (the row's `copyText`, the same guard as `.copyRow`) into the
+    /// composer, then ask the composer to take focus.
+    case quoteRow(id: ChatRow.ID)
     case copyCode(text: String, token: String)
     case copyFeedbackExpired(token: String)
     /// Branch this assistant message into a new chat (#34): a one-shot `session.create`
@@ -1383,6 +1527,10 @@ public struct ChatFeature {
     /// link reuses the new-chat seat, #93 / #138). Dictation starts the mic only if idle.
     /// Never sent by the view.
     case startLaunchAction(LaunchAction)
+    /// The composer acted on focus request `token` (#187) — whatever `becomeFirstResponder()`
+    /// returned. Clears ``State/composerFocusRequest`` only when it still holds `token`; a
+    /// stale report (a newer request already replaced it) is ignored.
+    case composerFocusRequestHandled(token: Int)
     case recordingPermission(Bool)
     case recordingStarted
     case recordingLevel(Float)
@@ -1544,6 +1692,11 @@ public struct ChatFeature {
       /// rather than waiting for the next poll. Always server-confirmed — never a cached
       /// guess (the SQLite `running-guess` must never start a glow on its own).
       case runningChanged(sessionID: String, running: Bool)
+      /// A new chat's first send (r11) stopped before any turn started — its `session.create`
+      /// failed, or a pending model/effort write failed or needs confirmation. `isSending`
+      /// just cleared, but there may be no session id for `runningChanged`, so the parent gets
+      /// this id-less signal instead and applies the same detached-slot teardown policy.
+      case firstSendStopped
       /// A branch `session.create` resolved (#34) — the parent replaces the slot with a
       /// chat PRIMED from the create response (the full `SessionHandle`: stored id for
       /// list/marker identity + live id for `session.activate` attach). The new session
@@ -1705,6 +1858,7 @@ public struct ChatFeature {
       case .teardown:
         resetPendingApprovalMode(&state)
         state.isReplayReadPending = false
+        state.composerFocusRequest = nil
         state.fold = FoldExpansion()
         // `filePreview` and `modelPicker` (the `@Presents` children) are deliberately NOT in
         // this list: their load and download effects are wrapped by `.ifLet`, which cancels
@@ -1842,22 +1996,56 @@ public struct ChatFeature {
         )
 
       case let .sessionResult(.success(handle)):
-        if let contract = handle.info?.desktopContract { state.desktopContract = contract }
-        // `session.create` only — a fresh session has no context yet, so no usage fetch.
-        // (Re-hydration of a stored session goes through `.activateResult` instead.)
-        state.liveSessionID = handle.sessionID
-        state.storedSessionID = handle.storedSessionID ?? state.storedSessionID
-        state.status = .ready
-        state.awaitsFirstPersist = true // a freshly minted key has no DB row yet (#132)
-        // The create handshake IS this chat's hydrate (#80): the handle may carry a
-        // `stored_session_id`, which would otherwise flip `showsEmptyHero` off for a chat
-        // whose only history is the nothing the server just created.
-        if !state.hasHydrated { arm(&state) } // first handshake: nothing before it is read (#74)
-        state.hasHydrated = true
-        // A fresh session never hydrates (`session.create` resolves directly to ready), so
-        // this is its catalog-fetch point (#36) — without it a brand-new chat would have no
-        // slash panel until the first foreground re-hydrate.
-        return .merge(commandCatalogEffect(state, sessionID: handle.sessionID), readApprovalMode(state))
+        return applySessionCreated(handle, into: &state)
+
+      case let .firstSendCreated(.success(handle)):
+        guard state.firstSendPhase == .creating else { return .none }
+        // A command-shaped draft routes by the catalog (#36), so when the open-time
+        // session-less fetch brought none, load it for the new session FIRST and route after.
+        let draft = state.firstSendDraft
+        let waitsForCatalog = SlashSuggestionFilter.isCommandShaped(draft?.text ?? "")
+          && draft?.attachments.isEmpty == true
+          && state.commandCatalog == nil && !state.commandsUnsupported
+        let bookkeeping = applySessionCreated(handle, fetchCatalog: !waitsForCatalog, into: &state)
+        guard waitsForCatalog else { return .merge(bookkeeping, advanceFirstSend(&state)) }
+        state.firstSendPhase = .loadingCatalog
+        return .merge(
+          bookkeeping,
+          commandCatalogEffect(state, sessionID: handle.sessionID, advancesFirstSend: true)
+        )
+
+      case let .firstSendCreated(.failure(error)):
+        guard state.firstSendPhase == .creating else { return .none }
+        // No session, no row, no submit: the draft and the pending picks stay for a retry
+        // (the next tap runs the create again). Never retried automatically.
+        state.firstSendPhase = nil
+        keepFirstSendDraft(&state)
+        state.isSending = false
+        state.errorBanner = error.isDisconnected || error == .notConnected || error.isTimedOut
+          ? "Couldn’t start the chat — the connection dropped. Try again."
+          : error.message
+        return .send(.delegate(.firstSendStopped))
+
+      case .firstSendAdvance:
+        guard state.firstSendPhase != nil else { return .none }
+        return advanceFirstSend(&state)
+
+      case let .pickerSessionCreated(.success(handle)):
+        guard state.isCreatingPickerSession else { return .none }
+        state.isCreatingPickerSession = false
+        let bookkeeping = applySessionCreated(handle, into: &state)
+        // Picks held for the first send now have a session to go to.
+        let picks = flushPendingPicks(&state)
+        guard state.modelPicker != nil else { return .merge(bookkeeping, picks) }
+        return .merge(
+          bookkeeping, picks, .send(.modelPicker(.presented(.sessionCreated(handle.sessionID))))
+        )
+
+      case let .pickerSessionCreated(.failure(error)):
+        guard state.isCreatingPickerSession else { return .none }
+        state.isCreatingPickerSession = false
+        state.modelPicker?.error = error.message
+        return .none
 
       case let .usageResponse(usage):
         state.usage = usage
@@ -1986,6 +2174,9 @@ public struct ChatFeature {
         // never engages from mobile (its queued slot is merge-only with no edit/delete API).
         // The queue entry freezes the whole draft; the drain replays it through the normal
         // submit pipeline (attachments, slash routing, #17 heal) once the session is idle.
+        // The first-send pipeline (r11) is already sending this very draft: a second tap
+        // (double tap) must neither queue it nor start a second create.
+        guard state.firstSendPhase == nil else { return .none }
         if state.isSending || state.slashExecInFlight {
           guard state.canQueue else { return .none }
           let queuedText = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2005,7 +2196,27 @@ public struct ChatFeature {
           // Typing barge-in (#74): the queued entry's eventual `prompt.submit` carries it.
           return stopReadAloudPlayback(&state, bargeIn: true)
         }
-        guard state.canSend, let sessionID = state.liveSessionID else { return .none }
+        guard state.canSend else { return .none }
+        if state.liveSessionID == nil, state.needsFirstCreate {
+          // A new plain chat creates its server session on its first send (r11), never on
+          // open. `isSending` holds the composer (one create per tap); the draft and the
+          // attachments stay put until `submitDraft` takes them, so a failed create loses
+          // nothing. Same params as the old open-time create: the slot's profile only.
+          // The draft is saved NOW: what goes out is the composer as it was on this tap,
+          // whatever is typed, attached or cleared while the session is created.
+          state.isSending = true
+          state.errorBanner = nil
+          state.firstSendPhase = .creating
+          state.firstSendDraft = State.FirstSendDraft(
+            text: state.composerText.trimmingCharacters(in: .whitespacesAndNewlines),
+            attachments: state.attachments
+          )
+          let profile = state.profileName
+          return .run { [gateway] send in
+            await send(.firstSendCreated(createSessionRPC(fields: [:], profile: profile, gateway: gateway)))
+          }
+        }
+        guard let sessionID = state.liveSessionID else { return .none }
         // Typing barge-in (#74): a user send silences the clip and stamps the latch, which
         // this very submit consumes (`interrupted: true` on its `prompt.submit`).
         let bargeIn = stopReadAloudPlayback(&state, bargeIn: true)
@@ -2089,12 +2300,16 @@ public struct ChatFeature {
         // Not consumed for read-aloud (#74): the interrupted turn's `message.complete` still
         // follows, and its final reply is read like any other.
         freezeTurn(into: &state)
+        let profile = state.profileName
         return .merge(
           .cancel(id: CancelID.turnTimer),
           // Interrupt ends the turn — drop the anchor so it can't resurrect on hydrate.
           clearTurnAnchor(state),
           .run { [gateway] _ in
-            _ = try? await gateway.send("session.interrupt", .object(["session_id": .string(sessionID)]))
+            _ = try? await gateway.send(
+              "session.interrupt",
+              GatewayParams.session("session.interrupt", sessionID: sessionID, profile: profile)
+            )
           }
         )
 
@@ -2143,11 +2358,15 @@ public struct ChatFeature {
         // a turn that was already over or whose terminal was lost on a dropping socket.
         state.isSending = false
         freezeTurn(into: &state)
+        let profile = state.profileName
         return .merge(
           .cancel(id: CancelID.turnTimer),
           clearTurnAnchor(state),
           .run { [gateway] send in
-            _ = try? await gateway.send("session.interrupt", .object(["session_id": .string(sessionID)]))
+            _ = try? await gateway.send(
+              "session.interrupt",
+              GatewayParams.session("session.interrupt", sessionID: sessionID, profile: profile)
+            )
             await send(.maybeDrainQueue)
           }
         )
@@ -2252,25 +2471,36 @@ public struct ChatFeature {
         state.transcript.append(
           ChatRow(id: rowID, kind: .status(kind: interaction.statusKind, text: approve ? "Approved" : "Denied"))
         )
-        let params: JSONValue
+        let fields: [String: JSONValue]
         if let requestID = request.requestID {
-          params = .object([
-            "session_id": .string(sessionID),
+          fields = [
             "request_id": .string(requestID),
             "choice": .string(effectiveChoice),
             "all": .bool(false),
-          ])
+          ]
         } else {
           let choice = approve ? (all ? "session" : "once") : "deny"
-          params = .object([
-            "session_id": .string(sessionID),
+          fields = [
             "choice": .string(choice),
             "all": .bool(all),
-          ])
+          ]
         }
+        let heal = state.healTarget
+        state.legacyApprovalAnswersThisTurn.insert(rowID)
         return .run { [gateway] send in
+          func respond(_ targetID: String) async throws -> JSONValue {
+            try await gateway.send(
+              "approval.respond",
+              GatewayParams.session("approval.respond", sessionID: targetID, profile: heal.profile, fields)
+            )
+          }
           do {
-            let result = try await gateway.send("approval.respond", params)
+            // A stale live id self-heals once and replays (#17). The server resolves a
+            // request-bound respond by its `request_id` on its own; the FIFO shape (older
+            // agents, the push-tap recovered card) needs the healed id.
+            let result = try await withSessionHeal(
+              respond, sessionID: sessionID, heal: heal, gateway: gateway, send: send
+            )
             // The server answers `{"resolved": n}` — the count of queue entries this
             // respond resolved. `0` means the queue was already empty (handled on another
             // client, or a recovered-card blind respond after the fact), so the optimistic
@@ -2280,7 +2510,9 @@ public struct ChatFeature {
               await send(.approvalRespondResult(rowID: rowID, resolved: 0))
             }
           } catch {
-            await send(.approvalRespondResult(rowID: rowID, resolved: nil))
+            await send(.legacyRespondFailed(
+              rowID: rowID, interaction: interaction, banner: Self.approvalFailureBanner
+            ))
           }
         }
 
@@ -2314,24 +2546,13 @@ public struct ChatFeature {
         return drainQueueIfReady(into: &state)
 
       case let .approvalRespondResult(rowID, resolved):
-        switch resolved {
-        case .some(0):
-          // Nothing was resolved server-side (verified no-op) — the approval was already
-          // handled elsewhere. Patch the optimistic status row honestly; the next hydrate
-          // replaces it wholesale with deterministic ids anyway (server wins), and a row
-          // already replaced by such a hydrate is a silent nil-lookup no-op.
-          if case let .status(kind, _) = state.transcript[id: rowID]?.kind {
-            state.transcript[id: rowID]?.kind = .status(kind: kind, text: "Already handled elsewhere")
-          }
-        case .none:
-          // The RPC threw — the card is already dismissed, so surface the failure instead
-          // of silently swallowing it. The optimistic row stands: whether the answer reached
-          // the server is unknowable here, and the banner is the signal.
-          state.errorBanner = Self.approvalFailureBanner
-        default:
-          // Defensive only: the effect never feeds back a resolved >= 1 (the optimistic
-          // "Approved"/"Denied" row is already correct, no action needed).
-          break
+        // Nothing was resolved server-side (verified no-op) — the approval was already
+        // handled elsewhere. Patch the optimistic status row honestly; the next hydrate
+        // replaces it wholesale with deterministic ids anyway (server wins), and a row
+        // already replaced by such a hydrate is a silent nil-lookup no-op. The effect never
+        // feeds back a resolved >= 1 (the optimistic row is already correct).
+        if resolved == 0, case let .status(kind, _) = state.transcript[id: rowID]?.kind {
+          state.transcript[id: rowID]?.kind = .status(kind: kind, text: "Already handled elsewhere")
         }
         return .none
 
@@ -2343,12 +2564,27 @@ public struct ChatFeature {
         guard token == state.pendingInteractionToken else { return .none }
         return answerClarify(nil, into: &state)
 
-      case let .legacyRespondFailed(rowID, banner):
+      case let .legacyRespondFailed(rowID, interaction, banner):
         // The optimistic echo row must stop claiming an answer the server never got.
         if case let .status(kind, _) = state.transcript[id: rowID]?.kind {
           state.transcript[id: rowID]?.kind = .status(kind: kind, text: "Failed to send")
         }
         state.errorBanner = banner
+        // #204: the request is still open server-side, so bring its card back (fresh token)
+        // rather than leave it to time out unanswerable. Never over a card that arrived
+        // meanwhile, and never an approval once its turn ended (its row left
+        // `legacyApprovalAnswersThisTurn`): turn end dismisses a standing approval card, and
+        // one must not outlive its turn and lock the composer. A socket drop alone does not
+        // end it. A re-answer the server had already received comes back `resolved: 0`
+        // ("Already handled elsewhere").
+        let approvalTurnEnded = if case .approval = interaction {
+          state.legacyApprovalAnswersThisTurn.remove(rowID) == nil
+        } else {
+          false
+        }
+        if state.pendingInteraction == nil, !approvalTurnEnded {
+          state.present(interaction)
+        }
         return .none
 
       case let .respondToSecret(token, value):
@@ -2362,6 +2598,13 @@ public struct ChatFeature {
       case let .copyRow(id):
         guard let text = state.transcript[id: id]?.copyText, !text.isEmpty else { return .none }
         return copyWithFeedback(text, token: Self.rowCopyToken(id), state: &state)
+
+      case let .quoteText(text):
+        return quote(text, into: &state)
+
+      case let .quoteRow(id):
+        guard let text = state.transcript[id: id]?.copyText, !text.isEmpty else { return .none }
+        return quote(text, into: &state)
 
       case let .copyCode(text, token):
         guard !text.isEmpty else { return .none }
@@ -2477,7 +2720,7 @@ public struct ChatFeature {
         state.liveSessionID = handle.sessionID
         state.storedSessionID = handle.storedSessionID ?? state.storedSessionID
         state.attachLiveSessionID = handle.sessionID
-        return attachLive(sessionID: handle.sessionID)
+        return attachLive(sessionID: handle.sessionID, profile: state.profileName)
 
       case let .branchReplayResult(.failure(error)):
         // A transport-shaped interruption (socket drop / deliberate teardown while the
@@ -2560,6 +2803,12 @@ public struct ChatFeature {
 
       case let .startLaunchAction(action):
         return runLaunchAction(action, &state)
+
+      case let .composerFocusRequestHandled(token):
+        if state.composerFocusRequest == token {
+          state.composerFocusRequest = nil
+        }
+        return .none
 
       case let .recordingPermission(granted):
         guard granted else {
@@ -2838,6 +3087,7 @@ public struct ChatFeature {
         } else {
           state.composerText = ""
           state.attachments = []
+          restoreFirstSendLateEdits(&state)
         }
         return .none
 
@@ -2851,6 +3101,7 @@ public struct ChatFeature {
           reparkDrainingEntry(into: &state)
         } else {
           for index in state.attachments.indices { state.attachments[index].uploadState = .failed(message) }
+          restoreFirstSendLateEdits(&state)
         }
         // The attachment-submit path wrote the turn anchor; a failed upload never starts a
         // turn, so clear it — keeping every `setTurnAnchor` paired with a clear (mirrors
@@ -2870,6 +3121,7 @@ public struct ChatFeature {
           reparkDrainingEntry(into: &state)
         } else {
           for index in state.attachments.indices { state.attachments[index].uploadState = .failed("Attachments not supported") }
+          restoreFirstSendLateEdits(&state)
         }
         // Client-side turn end (the submit was aborted; no server event will follow): emit
         // `runningChanged(false)` so a DETACHED slot waiting on the turn is torn down
@@ -2984,8 +3236,36 @@ public struct ChatFeature {
       case .modelChipTapped:
         // The child loads `model.options` itself on its `.task` (#130). A second tap (a
         // double-tap, or one landing while the sheet animates in) must not reset the open picker.
-        guard state.modelPicker == nil, let sessionID = state.liveSessionID else { return .none }
-        state.modelPicker = ModelPickerFeature.State(sessionID: sessionID)
+        guard state.modelPicker == nil else { return .none }
+        if let sessionID = state.liveSessionID {
+          state.modelPicker = ModelPickerFeature.State(sessionID: sessionID, profile: state.profileName)
+          return .none
+        }
+        // A new chat before its first send has no session (r11): the sheet loads
+        // `model.options` session-less, and a pick is held as the pending pick.
+        guard state.needsFirstCreate, !state.isCreatingPickerSession else { return .none }
+        state.modelPicker = ModelPickerFeature.State(sessionID: nil, profile: state.profileName)
+        return .none
+
+      case .modelPicker(.presented(.delegate(.sessionRequired))):
+        // The agent won't serve `model.options` without a session (r11): this chip tap is the
+        // one pre-send path that creates the session early. Result → `.pickerSessionCreated`.
+        guard state.liveSessionID == nil, state.needsFirstCreate, !state.isCreatingPickerSession
+        else { return .none }
+        state.isCreatingPickerSession = true
+        let profile = state.profileName
+        return .run { [gateway] send in
+          await send(.pickerSessionCreated(createSessionRPC(fields: [:], profile: profile, gateway: gateway)))
+        }
+
+      case let .modelPicker(.presented(.modelOptionsResponse(.success(options)))):
+        // Before the first send (r11) no `session.info` has named the model, so the chip reads
+        // "Model"; the session-less load reports the profile's current one — show that. A
+        // pick (pending or confirmed) or a server-reported model is never overwritten.
+        if state.liveSessionID == nil, state.model == nil, state.pendingModelPick == nil,
+          let current = options.currentModel?.nonEmpty {
+          state.model = current
+        }
         return .none
 
       case let .modelPicker(.presented(.delegate(.modelSelected(model, providerSlug)))):
@@ -3058,7 +3338,9 @@ public struct ChatFeature {
         state.modelPicker?.applyError = message
         // Deliberately no `isSending`/`activity` change: a config change is not a turn. The
         // sheet stays open, the row deselects under the inline error (desktop parity).
-        return .none
+        // EXCEPT a first send's pending-pick write (r11): the send stops here — composer and
+        // the created session kept for the retry, nothing submitted.
+        return stopFirstSendAfterPickFailure(&state)
 
       case let .sessionFencesLearned(fences):
         adoptFences(fences, into: &state)
@@ -3072,7 +3354,8 @@ public struct ChatFeature {
         let text = "\(message) Tap \(model) again to switch anyway."
         state.errorBanner = text
         state.modelPicker?.applyError = text
-        return .none
+        // A first send's pending model needs the explicit re-pick too (r11): stop, keep the draft.
+        return stopFirstSendAfterPickFailure(&state)
 
       case let .fileReferenceTapped(path):
         // One sheet at a time: a second tap (a double-tap, or a tap landing while the sheet
@@ -3126,10 +3409,10 @@ public struct ChatFeature {
         let heal = state.healTarget
         return .run { [gateway] send in
           func rename(_ targetID: String) async throws {
-            _ = try await gateway.send("session.title", .object([
-              "session_id": .string(targetID),
-              "title": .string(trimmed),
-            ]))
+            _ = try await gateway.send("session.title", GatewayParams.session(
+              "session.title", sessionID: targetID, profile: heal.profile,
+              ["title": .string(trimmed)]
+            ))
           }
           do {
             // Stale live id after foreground: self-heal once, then replay the rename (#17).
@@ -3258,10 +3541,10 @@ public struct ChatFeature {
       // it has no DB row until its first prompt, so `session.resume` would 4007.
       if let live = state.attachLiveSessionID {
         state.hydrateRetriedAfterTimeout = false
-        return attachLive(sessionID: live)
+        return attachLive(sessionID: live, profile: state.profileName)
       }
-      // No stored id → a fresh session: `session.create` (handle only). A stored id →
-      // re-hydrate server-authoritatively via the unified `hydrate` path.
+      // A stored id → re-hydrate server-authoritatively via the unified `hydrate` path. No
+      // stored id → a new chat, whose `session.create` waits for the first send (below).
       if let stored = state.storedSessionID {
         state.hydrateRetriedAfterTimeout = false // fresh hydrate: the retry budget resets
         // Lossless reconnect (#98): a slot holding a watermark for its live session first
@@ -3273,7 +3556,7 @@ public struct ChatFeature {
         if state.replaySupported, !state.isSessionAuthority,
            let cursor = state.replayCursor, cursor.sessionID == state.liveSessionID {
           state.isReplayReadPending = true
-          return replayEventGap(cursor: cursor)
+          return replayEventGap(cursor: cursor, profile: state.profileName)
         }
         return hydrate(sessionID: stored, profile: state.profileName)
       }
@@ -3286,9 +3569,22 @@ public struct ChatFeature {
           state.hasReplayedBranchSeed = true
           return replayBranchSeed(seed, profile: state.profileName)
         }
+        // A spent seed still creates NOW: the slot was opened for the branch (not a new
+        // chat — `isUnpromptedNewChat` is false, so it could never create on a first send)
+        // and the banner promises the fresh chat.
         state.errorBanner = "Couldn’t restore the branch — starting a fresh chat."
         state.branchSeed = nil
+        return createSession(profile: state.profileName)
       }
+      // A new plain chat opens with NO server session (r11): `session.create` runs on the
+      // first send (`needsFirstCreate`), so an untouched chat never becomes a session on the
+      // agent. The only open-time RPC is the session-less slash catalog (when not ruled out);
+      // an agent that refuses it leaves the panel empty until the first send's own fetch.
+      if state.liveSessionID == nil, state.isUnpromptedNewChat {
+        return commandCatalogEffect(state, sessionID: nil)
+      }
+      // Anything else with no stored id (an old agent's id-less handle reconnecting) keeps
+      // today's fresh create.
       return createSession(profile: state.profileName)
 
     case .messageStart:
@@ -3594,8 +3890,22 @@ public struct ChatFeature {
     case let .sessionInfo(info):
       // Update the model/reasoning chip; later session.info events can be partial, so
       // only overwrite fields that are present.
-      if let model = info.model?.nonEmpty { state.model = model }
-      if let effort = info.reasoningEffort?.nonEmpty { state.reasoningEffort = effort }
+      // A pick still pending for the first send (r11) keeps the chip: the server's value
+      // only becomes that pick's rollback target (`confirmConfigKeys` leaves it alone).
+      if let model = info.model?.nonEmpty {
+        if state.pendingModelPick != nil {
+          state.pendingConfigRollback.updateValue(model, forKey: "model")
+        } else {
+          state.model = model
+        }
+      }
+      if let effort = info.reasoningEffort?.nonEmpty {
+        if state.pendingReasoningPick != nil {
+          state.pendingConfigRollback.updateValue(effort, forKey: "reasoning")
+        } else {
+          state.reasoningEffort = effort
+        }
+      }
       if let u = info.usage { state.usage = u }
       if let contract = info.desktopContract { state.desktopContract = contract }
       if let fences = SessionFences(revision: info.revision, generation: info.executionGeneration) {
@@ -3634,6 +3944,17 @@ public struct ChatFeature {
   /// The feedback token for a whole-row copy (#34). Public so the view's action bar can
   /// derive the same token to drive its checkmark-swap without duplicating the format.
   public static func rowCopyToken(_ id: ChatRow.ID) -> String { "row:\(id.uuidString)" }
+
+  /// Shared quote path (`.quoteText` / `.quoteRow`): append `text` to the draft as a
+  /// blockquote and raise a quote focus request. Composer-only — never touches `canSend`,
+  /// attachments, the prompt queue, the slash pipeline or the wire, so it is safe mid-turn,
+  /// mid-recording and under a card (the text lands; the card suppresses the focus).
+  private func quote(_ text: String, into state: inout State) -> Effect<Action> {
+    guard let block = QuoteComposer.blockquote(text) else { return .none }
+    state.composerText = QuoteComposer.inserting(block, into: state.composerText)
+    state.requestComposerFocus(for: .quote)
+    return .none
+  }
 
   /// Shared copy-with-checkmark path for code blocks (#9) and whole rows (#34): put the
   /// text on the pasteboard, mark `token` as recently copied, and clear it after a beat.
@@ -3900,6 +4221,7 @@ public struct ChatFeature {
     }
     state.serverRequests.removeAll()
     state.answeringServerRequestID = nil
+    state.legacyApprovalAnswersThisTurn.removeAll()
     // A replayed (#98) turn end is a past turn's: the push-tap hint is for the hydrate's.
     if !state.isFoldingReplay { state.expectsPendingApproval = false }
   }
@@ -4032,8 +4354,8 @@ public struct ChatFeature {
     // Method + value key differ per kind (verified against tui_gateway/server.py):
     // sudo.respond → "password", secret.respond → "value".
     let method = kind == .sudo ? "sudo.respond" : "secret.respond"
-    let params: JSONValue = .object([
-      "session_id": .string(sessionID),
+    // Neither method declares `profile`; the helper leaves it off (#212).
+    let params = GatewayParams.session(method, sessionID: sessionID, profile: state.profileName, [
       "request_id": .string(requestID),
       (kind == .sudo ? "password" : "value"): .string(value ?? ""),
     ])
@@ -4041,7 +4363,7 @@ public struct ChatFeature {
       do {
         _ = try await gateway.send(method, params)
       } catch {
-        await send(.legacyRespondFailed(rowID: rowID, banner: banner))
+        await send(.legacyRespondFailed(rowID: rowID, interaction: interaction, banner: banner))
       }
     }
   }
@@ -4073,7 +4395,9 @@ public struct ChatFeature {
     state.pendingInteraction = nil
     let rowID = uuid()
     state.transcript.append(ChatRow(id: rowID, kind: .status(kind: interaction.statusKind, text: echoText)))
-    let calls = Self.legacyClarifyRespondParams(request, answers, sessionID: sessionID)
+    let calls = Self.legacyClarifyRespondParams(
+      request, answers, sessionID: sessionID, profile: state.profileName
+    )
     return .run { [gateway] send in
       do {
         // Sequential, as desktop sends a legacy batch: the LAST lock resolves the tool, so
@@ -4082,7 +4406,9 @@ public struct ChatFeature {
           _ = try await gateway.send("clarify.respond", params)
         }
       } catch {
-        await send(.legacyRespondFailed(rowID: rowID, banner: Self.clarifyFailureBanner))
+        await send(.legacyRespondFailed(
+          rowID: rowID, interaction: interaction, banner: Self.clarifyFailureBanner
+        ))
       }
     }
   }
@@ -4096,12 +4422,15 @@ public struct ChatFeature {
   ///   per-question locks: the bare label, a multi-select's JSON-array string, `""` for a
   ///   skipped question); skipping the card is the question-less `answer: ""` (cancel-all).
   static func legacyClarifyRespondParams(
-    _ request: ClarifyRequest, _ answers: [String: ClarifyAnswer]?, sessionID: String
+    _ request: ClarifyRequest, _ answers: [String: ClarifyAnswer]?, sessionID: String,
+    profile: String? = nil
   ) -> [JSONValue] {
+    // `clarify.respond` doesn't declare `profile`; the helper leaves it off (#212).
     func params(_ extra: [String: JSONValue]) -> JSONValue {
-      .object(extra.merging([
-        "session_id": .string(sessionID), "request_id": .string(request.requestID ?? ""),
-      ]) { current, _ in current })
+      GatewayParams.session(
+        "clarify.respond", sessionID: sessionID, profile: profile,
+        extra.merging(["request_id": .string(request.requestID ?? "")]) { current, _ in current }
+      )
     }
     guard let answers, request.isBatch else {
       return [params(["answer": .string(singleWireText(request, answers, stripsRecommended: false))])]
@@ -4186,7 +4515,7 @@ public struct ChatFeature {
     if let live = state.attachLiveSessionID {
       state.hasRequestedSession = true
       state.hydrateRetriedAfterTimeout = false
-      return attachLive(sessionID: live)
+      return attachLive(sessionID: live, profile: state.profileName)
     }
     guard let sessionID = state.sessionKey else {
       // Connected but the session id hasn't resolved yet (`session.create` still in
@@ -4763,14 +5092,15 @@ public struct ChatFeature {
   /// server memory, re-binds its transport to THIS socket (also cancelling the server's
   /// orphan reap of parked WS sessions), and returns the same authoritative payload shape
   /// (`messages`/`info`/`running`/`inflight`) — applied through the standard
-  /// `.activateResult` path. No `profile` param: the live session already carries its
-  /// profile binding. Shares `CancelID.hydrate` with `hydrate` (one outstanding hydrate;
-  /// a deliberate socket teardown cancels it).
-  private func attachLive(sessionID: String) -> Effect<Action> {
+  /// `.activateResult` path. Carries the slot's `profile` (#212: its contract declares it, and
+  /// a multi-profile gateway otherwise looks in the launch profile). Shares `CancelID.hydrate`
+  /// with `hydrate` (one outstanding hydrate; a deliberate socket teardown cancels it).
+  private func attachLive(sessionID: String, profile: String?) -> Effect<Action> {
     .run { [gateway] send in
       do {
         let result = try await gateway.send(
-          "session.activate", .object(["session_id": .string(sessionID)])
+          "session.activate",
+          GatewayParams.session("session.activate", sessionID: sessionID, profile: profile)
         )
         if let response = result.decoded(ActivateResponse.self), !response.sessionID.isEmpty {
           await send(.activateResult(.success(response)))
@@ -4796,10 +5126,8 @@ public struct ChatFeature {
   /// wins.
   private func hydrate(sessionID: String, profile: String?) -> Effect<Action> {
     .run { [gateway] send in
-      var fields: [String: JSONValue] = ["session_id": .string(sessionID)]
-      // Scope to the active profile (binds that profile's HERMES_HOME + state.db).
-      if let profile { fields["profile"] = .string(profile) }
-      let params: JSONValue = .object(fields)
+      // Scoped to the active profile (binds that profile's HERMES_HOME + state.db).
+      let params = GatewayParams.session("session.resume", sessionID: sessionID, profile: profile)
       do {
         let result = try await gateway.send("session.resume", params)
         if let response = result.decoded(ActivateResponse.self), !response.sessionID.isEmpty {
@@ -4821,20 +5149,22 @@ public struct ChatFeature {
   }
 
   /// The reconnect replay read (#98): `session.events.since {session_id, last_seen}` for the
-  /// cursor's live session, with nothing else — no `profile` (the legacy ring is
-  /// process-global by live id) and no `replay_epoch` (a canonical-authority field; the
-  /// method forbids unknown keys). Default 30 s budget: a slow read only delays the hydrate,
-  /// and its timeout spends the hydrate's same-socket retry (`applyEventReplayResult`).
+  /// cursor's live session, plus the slot's `profile` when the agent has the profiles API
+  /// (#212: Hermes `SessionEventsSinceParams(SessionParams)` declares it, and a multi-profile
+  /// gateway routes a profile-less call to its launch profile). Never `replay_epoch` (a
+  /// canonical-authority field; the method forbids unknown keys). Without a profile the frame
+  /// is exactly `{session_id, last_seen}`. Default 30 s budget: a slow read only delays the
+  /// hydrate, and its timeout spends the hydrate's same-socket retry (`applyEventReplayResult`).
   ///
   /// A failure is noted in the debug log and NOT surfaced as a banner — the deliberate
   /// carve-out documented on `applyEventReplayResult`. A cancelled read (drop/teardown) is not a
   /// failure and writes no note.
-  private func replayEventGap(cursor: State.ReplayCursor) -> Effect<Action> {
+  private func replayEventGap(cursor: State.ReplayCursor, profile: String?) -> Effect<Action> {
     .run { [gateway, debugLog] send in
-      let params: JSONValue = .object([
-        "session_id": .string(cursor.sessionID),
-        "last_seen": .number(Double(cursor.seq)),
-      ])
+      let params = GatewayParams.session(
+        "session.events.since", sessionID: cursor.sessionID, profile: profile,
+        ["last_seen": .number(Double(cursor.seq))]
+      )
       let result: Result<ReplayBatch, GatewayError>
       do {
         let value = try await gateway.send("session.events.since", params)
@@ -4866,9 +5196,7 @@ public struct ChatFeature {
   /// hydrate at a time; a deliberate socket teardown cancels it).
   private func probeBranchResume(sessionID: String, profile: String?) -> Effect<Action> {
     .run { [gateway] send in
-      var fields: [String: JSONValue] = ["session_id": .string(sessionID)]
-      if let profile { fields["profile"] = .string(profile) }
-      let params: JSONValue = .object(fields)
+      let params = GatewayParams.session("session.resume", sessionID: sessionID, profile: profile)
       do {
         let result = try await gateway.send("session.resume", params)
         if let response = result.decoded(ActivateResponse.self), !response.sessionID.isEmpty {
@@ -5190,7 +5518,7 @@ public struct ChatFeature {
     // the prior resume behavior so the gauge isn't blank until the next turn.
     if state.usage == nil {
       return .merge(
-        fetchUsage(sessionID: response.sessionID), persist, timerEffect, runningEffect,
+        fetchUsage(sessionID: response.sessionID, profile: state.profileName), persist, timerEffect, runningEffect,
         catalogEffect, drainEffect, readApprovalMode(state)
       )
     }
@@ -5395,7 +5723,7 @@ public struct ChatFeature {
       if !state.hydrateRetriedAfterTimeout, let live = state.attachLiveSessionID {
         // Unpersisted branch (#34): the same-socket retry re-attaches by live id.
         state.hydrateRetriedAfterTimeout = true
-        return attachLive(sessionID: live)
+        return attachLive(sessionID: live, profile: state.profileName)
       }
       if !state.hydrateRetriedAfterTimeout, let sessionID = state.sessionKey {
         state.hydrateRetriedAfterTimeout = true
@@ -5467,10 +5795,12 @@ public struct ChatFeature {
   /// `session.usage` RPC returns the same `Usage` shape (mirrors the TUI's `/usage`). Old
   /// agents lacking the method answer `-32601` → ignored (gauge stays hidden); other errors
   /// are transient and the value still arrives on the next `message.complete`.
-  private func fetchUsage(sessionID: String) -> Effect<Action> {
+  private func fetchUsage(sessionID: String, profile: String?) -> Effect<Action> {
     .run { [gateway] send in
       do {
-        let result = try await gateway.send("session.usage", .object(["session_id": .string(sessionID)]))
+        let result = try await gateway.send(
+          "session.usage", GatewayParams.session("session.usage", sessionID: sessionID, profile: profile)
+        )
         if let usage = result.decoded(Usage.self) {
           await send(.usageResponse(usage))
         }
@@ -5490,13 +5820,24 @@ public struct ChatFeature {
   /// the `model.options` convention (a discrete one-shot `gateway.send`), capability-gated
   /// the attach way: `-32601` flips `commandsUnsupported`; any other failure is silent —
   /// the catalog stays `nil` and the next hydrate naturally retries.
-  private func commandCatalogEffect(_ state: State, sessionID: String) -> Effect<Action> {
-    guard state.commandCatalog == nil, !state.commandsUnsupported else { return .none }
+  ///
+  /// A nil `sessionID` is a new chat's open-time fetch (r11): no session exists yet, so it goes
+  /// out session-less (profile-scoped). `advancesFirstSend` (the first send of a command-shaped
+  /// draft) reports `.firstSendAdvance` once the fetch is over, whatever its outcome — the
+  /// draft then routes by whatever catalog there is.
+  private func commandCatalogEffect(
+    _ state: State, sessionID: String?, advancesFirstSend: Bool = false
+  ) -> Effect<Action> {
+    guard state.commandCatalog == nil, !state.commandsUnsupported else {
+      return advancesFirstSend ? .send(.firstSendAdvance) : .none
+    }
+    let profile = state.profileName
+    let params = sessionID.map {
+      GatewayParams.session("commands.catalog", sessionID: $0, profile: profile)
+    } ?? GatewayParams.sessionless("commands.catalog", profile: profile)
     return .run { [gateway] send in
       do {
-        let result = try await gateway.send(
-          "commands.catalog", .object(["session_id": .string(sessionID)])
-        )
+        let result = try await gateway.send("commands.catalog", params)
         // The lenient decode never throws, so an arbitrary/garbage payload surfaces as an
         // EMPTY catalog — as useless as none. Don't latch it: leave the state `nil`
         // (suggestions are empty either way) so a later hydrate can still recover.
@@ -5508,6 +5849,7 @@ public struct ChatFeature {
       } catch {
         // Transient failure: silent — the catalog stays `nil`; the next hydrate retries.
       }
+      if advancesFirstSend { await send(.firstSendAdvance) }
     }
   }
 
@@ -5523,10 +5865,9 @@ public struct ChatFeature {
   /// Failure is silent by design: the next real hydrate reconciles.
   private func refreshAfterSlashCommand(sessionID: String, profile: String?) -> Effect<Action> {
     .run { [gateway] send in
-      var fields: [String: JSONValue] = ["session_id": .string(sessionID)]
-      if let profile { fields["profile"] = .string(profile) }
+      let params = GatewayParams.session("session.resume", sessionID: sessionID, profile: profile)
       guard
-        let result = try? await gateway.send("session.resume", .object(fields)),
+        let result = try? await gateway.send("session.resume", params),
         let response = result.decoded(ActivateResponse.self), !response.sessionID.isEmpty
       else { return }
       await send(.slashHistoryRefreshed(response))
@@ -5615,7 +5956,9 @@ public struct ChatFeature {
         func runUploadAndSubmit(_ targetID: String) async throws {
           var refs: [String] = []
           for attachment in attachments {
-            if let ref = try await uploadAttachment(attachment, sessionID: targetID, gateway: gateway) {
+            if let ref = try await uploadAttachment(
+              attachment, sessionID: targetID, profile: heal.profile, gateway: gateway
+            ) {
               refs.append(ref)
             }
           }
@@ -5625,7 +5968,8 @@ public struct ChatFeature {
           _ = try await gateway.send(
             "prompt.submit",
             Self.promptSubmitParams(
-              sessionID: targetID, text: body, interrupted: interrupted, queued: fromQueue,
+              sessionID: targetID, profile: heal.profile, text: body, interrupted: interrupted,
+              queued: fromQueue,
               submissionID: submissionID
             )
           )
@@ -5785,7 +6129,8 @@ public struct ChatFeature {
         let receipt = try await gateway.send(
           "prompt.submit",
           Self.promptSubmitParams(
-            sessionID: healedID, text: text, interrupted: interrupted, queued: fromQueue,
+            sessionID: healedID, profile: heal.profile, text: text, interrupted: interrupted,
+            queued: fromQueue,
             submissionID: submissionID
           )
         )
@@ -5815,17 +6160,17 @@ public struct ChatFeature {
   /// one. The drain can find the server already running a turn the client never started (an
   /// accepted steer the turn ended before delivering becomes the server's own next turn).
   /// Both contracts (legacy `PromptSubmitParams`, canonical `CanonicalSubmitParams`) accept it.
+  ///
+  /// `profile` (#212) is the slot's profile, threaded by the helper (`GatewayParams.session`).
   fileprivate static func promptSubmitParams(
-    sessionID: String, text: String, interrupted: Bool, queued: Bool = false,
+    sessionID: String, profile: String?, text: String, interrupted: Bool, queued: Bool = false,
     submissionID: UUID? = nil
   ) -> JSONValue {
-    var params: [String: JSONValue] = [
-      "session_id": .string(sessionID), "text": .string(text),
-    ]
-    if interrupted { params["interrupted"] = .bool(true) }
-    if queued { params["queued"] = .bool(true) }
-    if let submissionID { params["submission_id"] = .string(submissionID.uuidString.lowercased()) }
-    return .object(params)
+    var fields: [String: JSONValue] = ["text": .string(text)]
+    if interrupted { fields["interrupted"] = .bool(true) }
+    if queued { fields["queued"] = .bool(true) }
+    if let submissionID { fields["submission_id"] = .string(submissionID.uuidString.lowercased()) }
+    return GatewayParams.session("prompt.submit", sessionID: sessionID, profile: profile, fields)
   }
 
   /// A fresh `prompt.submit` identity for one user send, or nil on a legacy host (#158).
@@ -6140,12 +6485,14 @@ public struct ChatFeature {
   /// one. Keys the info omits keep their entry — an absent field preserves, it doesn't confirm.
   /// The sheet's current provider takes the info's `provider` with the model
   /// (`ModelPickerFeature.State.confirmModelPick`).
+  /// A key still held as a first-send pending pick (r11) is not confirmed: the chip shows the
+  /// pick, and the rollback entry is its target.
   private func confirmConfigKeys(_ info: SessionInfo, into state: inout State) {
-    if info.model?.nonEmpty != nil {
+    if info.model?.nonEmpty != nil, state.pendingModelPick == nil {
       state.pendingConfigRollback.removeValue(forKey: "model")
       state.modelPicker?.confirmModelPick(provider: info.provider)
     }
-    if info.reasoningEffort?.nonEmpty != nil {
+    if info.reasoningEffort?.nonEmpty != nil, state.pendingReasoningPick == nil {
       state.pendingConfigRollback.removeValue(forKey: "reasoning")
     }
   }
@@ -6161,8 +6508,35 @@ public struct ChatFeature {
   /// A model row tapped in the picker (its `.modelSelected` delegate). `providerSlug` is the
   /// slug of the section the row was tapped in (nil when there is none).
   private func selectModel(_ model: String, providerSlug: String?, state: inout State) -> Effect<Action> {
-    // Blocked mid-turn (server returns 4009); the picker disables selection too.
-    guard !state.isSending, let sessionID = state.liveSessionID else { return .none }
+    // Blocked mid-turn (server returns 4009); the picker disables selection too. Also while
+    // the first send (r11) runs: a socket drop clears `isSending`, and a new pick would
+    // supersede (cancel) the first send's own write, leaving its pipeline waiting forever.
+    guard !state.isSending, state.firstSendPhase == nil else { return .none }
+    guard let sessionID = state.liveSessionID else {
+      // A new chat before its first send (r11): nothing to write to yet. Hold the pick —
+      // the chip and the sheet show it now; the first send routes it right after the create.
+      guard state.needsFirstCreate else { return .none }
+      let previousModel = state.pendingConfigRollback["model"] ?? state.model
+      state.pendingConfigRollback.updateValue(previousModel, forKey: "model")
+      state.model = model
+      _ = state.modelPicker?.applyOptimisticModelPick(providerSlug: providerSlug)
+      clearConfigError(&state)
+      state.pendingModelConfirmation = nil
+      state.pendingModelPick = State.PendingModelPick(model: model, providerSlug: providerSlug)
+      return .none
+    }
+    return routeModelPick(model, providerSlug: providerSlug, sessionID: sessionID, state: &state)
+  }
+
+  /// The model write itself — `selectModel`'s routing once a session exists, shared with the
+  /// first send's pending pick (r11): `config.set` on a normal host, the fenced
+  /// `session.mutate {operation: model}` on a session-authority host. `advancesFirstSend`
+  /// reports `.firstSendAdvance` when the server accepted it; a failure or a
+  /// `confirmation_required` lands on the usual rollback actions instead.
+  private func routeModelPick(
+    _ model: String, providerSlug: String?, sessionID: String, advancesFirstSend: Bool = false,
+    state: inout State
+  ) -> Effect<Action> {
     // Roll back to the last SERVER-confirmed value, not to a still-in-flight pick's.
     let previousModel = state.pendingConfigRollback["model"] ?? state.model
     state.pendingConfigRollback.updateValue(previousModel, forKey: "model")
@@ -6184,12 +6558,14 @@ public struct ChatFeature {
       return mutateModel(
         model: model, providerSlug: providerSlug, confirm: confirm, wireValue: wireValue,
         previousValue: previousModel, previousProvider: previousProvider,
-        sessionID: sessionID, fences: state.sessionFences, heal: state.healTarget
+        sessionID: sessionID, fences: state.sessionFences, heal: state.healTarget,
+        advancesFirstSend: advancesFirstSend
       )
     }
     return configSet(
       key: "model", value: wireValue, previousValue: previousModel,
-      previousProvider: previousProvider, sessionID: sessionID, heal: state.healTarget
+      previousProvider: previousProvider, sessionID: sessionID, heal: state.healTarget,
+      advancesFirstSend: advancesFirstSend
     )
   }
 
@@ -6213,7 +6589,8 @@ public struct ChatFeature {
   private func mutateModel(
     model: String, providerSlug: String?, confirm: String?, wireValue: String,
     previousValue: String?, previousProvider: String?,
-    sessionID: String, fences: SessionFences?, heal: State.HealTarget
+    sessionID: String, fences: SessionFences?, heal: State.HealTarget,
+    advancesFirstSend: Bool = false
   ) -> Effect<Action> {
     .run { [gateway, uuid] send in
       var payload: [String: JSONValue] = ["model": .string(model)]
@@ -6249,6 +6626,7 @@ public struct ChatFeature {
         ) ?? used {
           await send(.sessionFencesLearned(learned))
         }
+        if advancesFirstSend { await send(.firstSendAdvance) }
       } catch is CancellationError {
         // Superseded by a newer pick: that pick owns the optimistic state and any rollback.
         return
@@ -6269,15 +6647,208 @@ public struct ChatFeature {
 
   /// An effort row tapped in the picker (its `.reasoningSelected` delegate).
   private func selectReasoning(_ effort: String, state: inout State) -> Effect<Action> {
-    guard !state.isSending, let sessionID = state.liveSessionID else { return .none }
+    guard !state.isSending, state.firstSendPhase == nil else { return .none }
+    guard let sessionID = state.liveSessionID else {
+      // Before the first send (r11): held like the model pick, routed after it.
+      guard state.needsFirstCreate else { return .none }
+      let previousEffort = state.pendingConfigRollback["reasoning"] ?? state.reasoningEffort
+      state.pendingConfigRollback.updateValue(previousEffort, forKey: "reasoning")
+      state.reasoningEffort = effort
+      clearConfigError(&state)
+      state.pendingReasoningPick = effort
+      return .none
+    }
+    return routeReasoningPick(effort, sessionID: sessionID, state: &state)
+  }
+
+  /// The effort write (`config.set reasoning` inside the #17 heal), shared with the first
+  /// send's pending pick (r11) — see `routeModelPick`.
+  private func routeReasoningPick(
+    _ effort: String, sessionID: String, advancesFirstSend: Bool = false, state: inout State
+  ) -> Effect<Action> {
     let previousEffort = state.pendingConfigRollback["reasoning"] ?? state.reasoningEffort
     state.pendingConfigRollback.updateValue(previousEffort, forKey: "reasoning")
     state.reasoningEffort = effort
     clearConfigError(&state)
     return configSet(
       key: "reasoning", value: effort, previousValue: previousEffort, sessionID: sessionID,
-      heal: state.healTarget
+      heal: state.healTarget, advancesFirstSend: advancesFirstSend
     )
+  }
+
+  // MARK: - First send (r11)
+
+  /// The `session.create` bookkeeping every create handshake shares: the open-time create of
+  /// a non-plain slot (`.sessionResult`), a new chat's first send (`.firstSendCreated`) and
+  /// the chip-tap create (`.pickerSessionCreated`). `fetchCatalog` false when the first send
+  /// fetches the catalog itself, in sequence.
+  private func applySessionCreated(
+    _ handle: SessionHandle, fetchCatalog: Bool = true, into state: inout State
+  ) -> Effect<Action> {
+    if let contract = handle.info?.desktopContract { state.desktopContract = contract }
+    // `session.create` only — a fresh session has no context yet, so no usage fetch.
+    // (Re-hydration of a stored session goes through `.activateResult` instead.)
+    state.liveSessionID = handle.sessionID
+    state.storedSessionID = handle.storedSessionID ?? state.storedSessionID
+    state.status = .ready
+    state.awaitsFirstPersist = true // a freshly minted key has no DB row yet (#132)
+    // The create handshake IS this chat's hydrate (#80): the handle may carry a
+    // `stored_session_id`, which would otherwise flip `showsEmptyHero` off for a chat
+    // whose only history is the nothing the server just created.
+    if !state.hasHydrated { arm(&state) } // first handshake: nothing before it is read (#74)
+    state.hasHydrated = true
+    // A fresh session never hydrates (`session.create` resolves directly to ready), so
+    // this is its catalog-fetch point (#36) — a no-op when the open-time session-less
+    // fetch already loaded it.
+    let catalog = fetchCatalog ? commandCatalogEffect(state, sessionID: handle.sessionID) : .none
+    return .merge(catalog, readApprovalMode(state))
+  }
+
+  /// The next first-send step after the create (and the catalog, when it was due): the
+  /// pending model write, then the pending effort write — each waits for the server's accept
+  /// (`.firstSendAdvance`) — then the normal `submitDraft` (attachments upload first, then
+  /// `prompt.submit` / the slash route) on the new live id.
+  private func advanceFirstSend(_ state: inout State) -> Effect<Action> {
+    guard let phase = state.firstSendPhase else { return .none }
+    guard let sessionID = state.liveSessionID else {
+      // The session went away under the send: stop like a failed create, so a detached
+      // slot is torn down (r11#03).
+      state.firstSendPhase = nil
+      keepFirstSendDraft(&state)
+      state.isSending = false
+      return .send(.delegate(.firstSendStopped))
+    }
+    if phase != .applyingModel, phase != .applyingReasoning, let pick = state.pendingModelPick {
+      state.pendingModelPick = nil
+      state.firstSendPhase = .applyingModel
+      return routeModelPick(
+        pick.model, providerSlug: pick.providerSlug, sessionID: sessionID, advancesFirstSend: true,
+        state: &state
+      )
+    }
+    if phase != .applyingReasoning, let effort = state.pendingReasoningPick {
+      state.pendingReasoningPick = nil
+      state.firstSendPhase = .applyingReasoning
+      return routeReasoningPick(effort, sessionID: sessionID, advancesFirstSend: true, state: &state)
+    }
+    // Everything is in place: hand the draft SAVED AT THE TAP to the ONE submit pipeline.
+    // The composer stayed editable meanwhile, so the saved draft goes into it for the submit —
+    // `submitDraft`'s composer path clears it on success and keeps it for a retry on failure,
+    // exactly as for any other send — and anything typed or attached since the tap is held
+    // aside (`firstSendLateEdits`) and comes back once the submit no longer needs the
+    // composer: at once for a text/slash submit (it clears the composer synchronously), on
+    // the upload's success or failure for an attachment submit. `isSending` is released first
+    // — `submitDraft` sets it again on every path that sends — and `canSend` re-checks the
+    // remaining gates (a paste still loading just stops here, draft and session kept).
+    let draft = state.firstSendDraft
+    state.firstSendPhase = nil
+    state.firstSendDraft = nil
+    state.isSending = false
+    guard let draft else { return .send(.delegate(.firstSendStopped)) }
+    // `canSend` does not look at the socket: a drop while a pick was in flight stops here
+    // too, rather than submitting into a dead socket. Either stop still tells the parent, so
+    // a detached slot is torn down (r11#03); the composer keeps what the user has (an emptied
+    // one gets the saved draft back).
+    guard state.status == .ready else {
+      if state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        state.attachments.isEmpty {
+        state.composerText = draft.text
+        state.attachments = draft.attachments
+      }
+      state.errorBanner = "Couldn’t start the chat — the connection dropped. Try again."
+      return .send(.delegate(.firstSendStopped))
+    }
+    let edited = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines) != draft.text
+      || state.attachments != draft.attachments
+    state.firstSendLateEdits = edited
+      ? State.FirstSendLateEdits(
+        sentText: draft.text, text: state.composerText, attachments: state.attachments
+      ) : nil
+    state.composerText = draft.text
+    state.attachments = draft.attachments
+    guard state.canSend else {
+      restoreFirstSendLateEdits(&state)
+      return .send(.delegate(.firstSendStopped))
+    }
+    let bargeIn = stopReadAloudPlayback(&state, bargeIn: true)
+    let submit = submitDraft(
+      text: draft.text, attachments: draft.attachments, fromQueue: false,
+      sessionID: sessionID, state: &state
+    )
+    if draft.attachments.isEmpty { restoreFirstSendLateEdits(&state) }
+    return .merge(bargeIn, submit)
+  }
+
+  /// A first send stopped before its submit (r11): the saved draft is dropped, but if the
+  /// composer was emptied meanwhile it comes back there, so the stopped send loses nothing.
+  private func keepFirstSendDraft(_ state: inout State) {
+    defer { state.firstSendDraft = nil }
+    guard let draft = state.firstSendDraft,
+      state.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      state.attachments.isEmpty
+    else { return }
+    state.composerText = draft.text
+    state.attachments = draft.attachments
+  }
+
+  /// Puts the edits held aside during a first send's submit (`firstSendLateEdits`) back into
+  /// the composer. After a submit that cleared the composer they return minus the text that
+  /// was just sent (typing on after the tap leaves only the new words); if the composer still
+  /// holds the (failed or refused) saved draft, the two merge so neither is lost: the late
+  /// text wins when it already contains the draft's text (the usual "kept typing"), else it
+  /// follows the draft's; late attachments join the draft's. No-op when none is held.
+  private func restoreFirstSendLateEdits(_ state: inout State) {
+    guard let late = state.firstSendLateEdits else { return }
+    state.firstSendLateEdits = nil
+    let current = state.composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lateText = late.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if current.isEmpty {
+      // Sent: keep only what was not part of it.
+      state.composerText = lateText.hasPrefix(late.sentText)
+        ? String(lateText.dropFirst(late.sentText.count))
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        : late.text
+    } else if lateText.contains(current) {
+      state.composerText = late.text
+    } else if !lateText.isEmpty {
+      state.composerText = current + "\n\n" + late.text
+    }
+    let present = Set(state.attachments.map(\.id))
+    state.attachments += late.attachments.filter { !present.contains($0.id) }
+  }
+
+  /// Picks held for the first send, routed as plain picks once a session exists without a send
+  /// (the chip-tap create, r11).
+  private func flushPendingPicks(_ state: inout State) -> Effect<Action> {
+    guard let sessionID = state.liveSessionID else { return .none }
+    var effects: [Effect<Action>] = []
+    if let pick = state.pendingModelPick {
+      state.pendingModelPick = nil
+      effects.append(routeModelPick(pick.model, providerSlug: pick.providerSlug, sessionID: sessionID, state: &state))
+    }
+    if let effort = state.pendingReasoningPick {
+      state.pendingReasoningPick = nil
+      effects.append(routeReasoningPick(effort, sessionID: sessionID, state: &state))
+    }
+    return .merge(effects)
+  }
+
+  /// A first send's model or effort write failed, or the model needs confirmation (r11): the
+  /// send stops. Composer, attachments and the created session stay for the retry; an effort
+  /// pick that never went out rolls back with the model. No-op outside a pick step.
+  private func stopFirstSendAfterPickFailure(_ state: inout State) -> Effect<Action> {
+    guard state.firstSendPhase == .applyingModel || state.firstSendPhase == .applyingReasoning
+    else { return .none }
+    state.firstSendPhase = nil
+    keepFirstSendDraft(&state)
+    state.isSending = false
+    if state.pendingReasoningPick != nil {
+      state.pendingReasoningPick = nil
+      if let previous = state.pendingConfigRollback.removeValue(forKey: "reasoning") {
+        state.reasoningEffort = previous
+      }
+    }
+    return .send(.delegate(.firstSendStopped))
   }
 
   private func resetPendingApprovalMode(_ state: inout State) {
@@ -6340,20 +6911,21 @@ public struct ChatFeature {
   /// `reasoning`) — never swallowed.
   private func configSet(
     key: String, value: String, previousValue: String?, previousProvider: String? = nil,
-    sessionID: String, heal: State.HealTarget
+    sessionID: String, heal: State.HealTarget, advancesFirstSend: Bool = false
   ) -> Effect<Action> {
     .run { [gateway] send in
       func setConfig(_ targetID: String) async throws {
-        _ = try await gateway.send("config.set", .object([
-          "session_id": .string(targetID),
-          "key": .string(key),
-          "value": .string(value),
-        ]))
+        _ = try await gateway.send("config.set", GatewayParams.session(
+          "config.set", sessionID: targetID, profile: heal.profile,
+          ["key": .string(key), "value": .string(value)]
+        ))
       }
       do {
         _ = try await withSessionHeal(
           setConfig, sessionID: sessionID, heal: heal, gateway: gateway, send: send
         )
+        // The first send (r11) submits only after the server accepted its pending pick.
+        if advancesFirstSend { await send(.firstSendAdvance) }
       } catch let error as GatewayError {
         await send(.configSetFailed(
           key: key, value: value, previousValue: previousValue, previousProvider: previousProvider,
@@ -6385,9 +6957,9 @@ private func steerQueuedEntry(
   gateway: HermesGatewayClient, send: Send<ChatFeature.Action>
 ) async -> SteerOutcome {
   func steer(_ targetID: String) async throws -> JSONValue {
-    try await gateway.send(
-      "session.steer", .object(["session_id": .string(targetID), "text": .string(text)])
-    )
+    try await gateway.send("session.steer", GatewayParams.session(
+      "session.steer", sessionID: targetID, profile: profile, ["text": .string(text)]
+    ))
   }
   do {
     do {
@@ -6456,9 +7028,9 @@ private func resumeLiveSession(
   storedSessionID: String, profile: String?,
   gateway: HermesGatewayClient, send: Send<ChatFeature.Action>
 ) async throws -> String {
-  var fields: [String: JSONValue] = ["session_id": .string(storedSessionID)]
-  if let profile { fields["profile"] = .string(profile) }
-  let result = try await gateway.send("session.resume", .object(fields))
+  let result = try await gateway.send(
+    "session.resume", GatewayParams.session("session.resume", sessionID: storedSessionID, profile: profile)
+  )
   guard let response = result.decoded(ActivateResponse.self), !response.sessionID.isEmpty else {
     throw GatewayError.server("Malformed session.resume result")
   }
@@ -6530,24 +7102,27 @@ private func fencedSessionMutate(
   payload: ([SessionMessage]) throws -> [String: JSONValue]
 ) async throws -> (result: JSONValue, fences: SessionFences) {
   func read() async throws -> (SessionFences, [SessionMessage]) {
-    var fields: [String: JSONValue] = ["session_id": .string(sessionID)]
+    var fields: [String: JSONValue] = [:]
     if !withMessages { fields["omit_messages"] = .bool(true) }
-    if let profile { fields["profile"] = .string(profile) }
-    let result = try await gateway.send("session.resume", .object(fields))
+    let result = try await gateway.send(
+      "session.resume", GatewayParams.session("session.resume", sessionID: sessionID, profile: profile, fields)
+    )
     guard let response = result.decoded(ActivateResponse.self), let fences = response.fences else {
       throw GatewayError.server("Session revision unavailable")
     }
     return (fences, response.messages)
   }
   func attempt(_ fences: SessionFences, _ messages: [SessionMessage]) async throws -> JSONValue {
-    try await gateway.send("session.mutate", .object([
-      "session_id": .string(sessionID),
-      "request_id": .string(uuid().uuidString.lowercased()),
-      "expected_revision": .number(Double(fences.revision)),
-      "expected_generation": .number(Double(fences.generation)),
-      "operation": .string(operation),
-      "payload": .object(try payload(messages)),
-    ]))
+    // `session.mutate` doesn't declare `profile`; the helper leaves it off (#212).
+    try await gateway.send("session.mutate", GatewayParams.session(
+      "session.mutate", sessionID: sessionID, profile: profile, [
+        "request_id": .string(uuid().uuidString.lowercased()),
+        "expected_revision": .number(Double(fences.revision)),
+        "expected_generation": .number(Double(fences.generation)),
+        "operation": .string(operation),
+        "payload": .object(try payload(messages)),
+      ]
+    ))
   }
   var fences: SessionFences
   var messages: [SessionMessage] = []
@@ -6655,6 +7230,14 @@ private func withSessionHeal<T>(
 private struct HealCursor {
   var sessionID: String
   var heal: ChatFeature.State.HealTarget?
+  /// The slot's profile (#212), kept apart from `heal` so it outlives the spent heal.
+  let profile: String?
+
+  init(sessionID: String, heal: ChatFeature.State.HealTarget) {
+    self.sessionID = sessionID
+    self.heal = heal
+    self.profile = heal.profile
+  }
 }
 
 /// `withSessionHeal` over a shared `HealCursor`: a not-found with the heal already spent
@@ -6817,13 +7400,15 @@ private func runDispatchDirective(
     // streams via events, so `isSending` (already true) follows the standard turn
     // lifecycle and `message.start` writes the turn anchor. `.slashCommandHandedOff`
     // releases the mid-exec hydrate guard without touching the lock.
+    let profile = cursor.profile
     do {
       try await withSessionHeal(
         { targetID in
           _ = try await gateway.send(
             "prompt.submit",
             ChatFeature.promptSubmitParams(
-              sessionID: targetID, text: message, interrupted: false, submissionID: submissionID
+              sessionID: targetID, profile: profile, text: message, interrupted: false,
+              submissionID: submissionID
             )
           )
         },
@@ -6892,15 +7477,16 @@ private func executeSlashCommand(
   // The genuine `slash.exec` rejection, kept so the `command.dispatch` fallback can prefer
   // it over the fallback's own routing-noise error (see below).
   var slashExecError: GatewayError?
+  let profile = cursor.profile
 
   // 1. Primary dispatcher: slash.exec.
   do {
     let result = try await withSessionHeal(
       { targetID in
-        try await gateway.send("slash.exec", .object([
-          "command": .string(String(command.drop(while: { $0 == "/" }))),
-          "session_id": .string(targetID),
-        ]))
+        try await gateway.send("slash.exec", GatewayParams.session(
+          "slash.exec", sessionID: targetID, profile: profile,
+          ["command": .string(String(command.drop(while: { $0 == "/" })))]
+        ))
       },
       cursor: &cursor, gateway: gateway, send: send
     )
@@ -6953,11 +7539,10 @@ private func executeSlashCommand(
   do {
     let directive = try await withSessionHeal(
       { targetID in
-        try await gateway.send("command.dispatch", .object([
-          "name": .string(name),
-          "arg": .string(arg),
-          "session_id": .string(targetID),
-        ]))
+        try await gateway.send("command.dispatch", GatewayParams.session(
+          "command.dispatch", sessionID: targetID, profile: profile,
+          ["name": .string(name), "arg": .string(arg)]
+        ))
       },
       cursor: &cursor, gateway: gateway, send: send
     )
@@ -7006,10 +7591,12 @@ private func executeCompress(
   do {
     let result = try await withSessionHeal(
       { targetID in
-        var fields: [String: JSONValue] = ["session_id": .string(targetID)]
+        var fields: [String: JSONValue] = [:]
         let topic = focusTopic.trimmingCharacters(in: .whitespacesAndNewlines)
         if !topic.isEmpty { fields["focus_topic"] = .string(topic) }
-        return try await gateway.send("session.compress", .object(fields))
+        return try await gateway.send("session.compress", GatewayParams.session(
+          "session.compress", sessionID: targetID, profile: heal.profile, fields
+        ))
       },
       sessionID: sessionID, heal: heal, gateway: gateway, send: send
     )
@@ -7088,26 +7675,27 @@ private func stagePicked(
 /// up from `attached_images` on the next `prompt.submit`). Mirrors the desktop's remote
 /// branch (`image.attach_bytes` / `pdf.attach` / `file.attach`).
 private func uploadAttachment(
-  _ attachment: ComposerAttachment, sessionID: String, gateway: HermesGatewayClient
+  _ attachment: ComposerAttachment, sessionID: String, profile: String?, gateway: HermesGatewayClient
 ) async throws -> String? {
+  func params(_ method: String, _ fields: [String: JSONValue]) -> JSONValue {
+    GatewayParams.session(method, sessionID: sessionID, profile: profile, fields)
+  }
   switch attachment.kind {
   case .image:
-    _ = try await gateway.send("image.attach_bytes", .object([
-      "session_id": .string(sessionID),
+    _ = try await gateway.send("image.attach_bytes", params("image.attach_bytes", [
       "content_base64": .string(attachment.base64),
       "filename": .string(attachment.filename),
     ]))
     return nil
   case .pdf:
-    _ = try await gateway.send("pdf.attach", .object([
-      "session_id": .string(sessionID),
+    // Hermes `PdfAttachParams` declares `filename`, never `name` — an unknown key is a 4000.
+    _ = try await gateway.send("pdf.attach", params("pdf.attach", [
       "content_base64": .string(attachment.base64),
-      "name": .string(attachment.filename),
+      "filename": .string(attachment.filename),
     ]))
     return nil
   case .file:
-    let result = try await gateway.send("file.attach", .object([
-      "session_id": .string(sessionID),
+    let result = try await gateway.send("file.attach", params("file.attach", [
       "data_url": .string(attachment.dataURL),
       "name": .string(attachment.filename),
     ]))

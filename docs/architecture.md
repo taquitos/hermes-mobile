@@ -317,7 +317,9 @@ diagnostics log as `connect.failed` (#193). Never a URL, header, cookie or
 the onboarding Server step's typed failure cards (`ProbeFailure`, each with a setup-guide
 button) and a post-login drop keeps the chat reconnect banner. The credentials-verdict
 fallback lands on the Server step for the stored URL, which probes on its own and then opens
-Sign in with the token prefilled (`ConnectionFeature.State(recovering:token:)`).
+Sign in with the token prefilled (`ConnectionFeature.State(recovering:token:)`). An `.offline`
+failure on a satisfied network path keeps this routing but gets an online reason line and a
+` (network path satisfied)` detail suffix (#205, `docs/features/onboarding.md`).
 
 A few protocol facts that shape the reducer (verified against the real Hermes source,
 not assumed):
@@ -357,9 +359,18 @@ not assumed):
 - **Profiles are device-local with per-call scoping** — the selected profile *name* lives
   in `PreferencesClient`; we never call `POST /api/profiles/active`. Instead the scoped list
   comes from `GET /api/profiles/sessions?profile=`, and an optional `profile` param threads
-  into `session.create`/`session.resume` (gateway), the archived sheet, search, cron,
+  into `session.create` and every session-scoped gateway RPC, the archived sheet, search, cron,
   session-scoped archive/rename/delete/unread (REST), and the three `/api/fs/*` file preview
-  routes (`docs/features/file-preview.md`). Whenever the agent has the profiles API,
+  routes (`docs/features/file-preview.md`). On the gateway every frame with a `session_id` is
+  built by `GatewayParams.session` (#212), which adds `profile` only on the methods whose Hermes
+  contract declares it (`GatewayParams.profileScopedMethods`: `prompt.submit`, the uploads,
+  `session.resume`/`activate`/`events.since`, `config.set`, `model.options`, the slash pipeline,
+  …): Hermes `Params` are `extra="forbid"`, so `session.mutate` and the legacy
+  `clarify`/`sudo`/`secret.respond` answers keep their profile-less shape. A multi-profile
+  gateway routes a profile-less call to its launch profile, so an RPC on another profile's
+  session would fail (`model.options` → `not_found`, `prompt.submit` → `permission_denied`).
+  `request.answer` (keyed by request id, no `session_id`) is unchanged. Whenever the agent has
+  the profiles API,
   that param is the **literal** selected name — including `"default"`; it is omitted only when
   the API is absent, so those agents stay byte-identical. The server reads an omitted profile
   as the dashboard's **launch** profile, not `"default"` (#114): under `hermes -p work
@@ -511,6 +522,13 @@ app's compile-time `apns_env` (`#if DEBUG` → `sandbox`, else `production`) mus
 `development` for Debug, `production` for Release) so distribution builds ship the right value.
 When APNs returns `410 Unregistered` the gateway relays it (HTTP 410) so the plugin drops the
 dead token from its store.
+The gateway sets `apns-collapse-id` to "s-" + the first 40 hex characters of sha256(session_id)
+(42 bytes, under APNs' 64-byte limit), so each session still collapses to one notification;
+the full session_id stays in the payload, because the app routes taps by it. The gateway checks
+the collapse id length before calling APNs and answers a 400 naming `apns-collapse-id`, never a 502.
+APNs `aps.thread-id` stays the full session_id, unchanged (the gateway ignores the plugin's
+`thread_id`), and the app never reads a collapse id or thread-id. This change lives in the
+gateway repo and was made for the collapse-id Request.
 
 **Triggers.** The plugin fires notifications from real Hermes plugin hooks, working in both
 CLI and gateway sessions:
@@ -649,8 +667,10 @@ gap until the turn ends. On the `.ready` that the advertisement gate releases, t
 stored-session path (not the `attachLive` branch attach, a branch-seed replay or
 `session.create`) therefore checks for a replay first: when the slot holds a cursor for its
 live session, `replaySupported` is still true, and the connection is not a session-authority
-one, it calls `session.events.since {session_id, last_seen}` (nothing else: no `profile`, no
-`replay_epoch`; the method rejects unknown keys) and hydrates only after the reply
+one, it calls `session.events.since {session_id, last_seen}` plus the slot's `profile` when the
+profiles API is present (#212: `SessionEventsSinceParams(SessionParams)` declares it, and a
+multi-profile gateway would read a profile-less call against its launch profile); still no
+`replay_epoch` (the method rejects unknown keys). It hydrates only after the reply
 (`applyEventReplayResult`):
 
 - **Fold.** The reply's events fold in order through `reduceGatewayEvent`, the same path as live
@@ -759,8 +779,11 @@ the DB row lazily on the first prompt. On agents without `_resume_materialize_mi
 `session.resume` of a reaped, never-prompted session answers 4007 "session not found", so the
 heal's own resume failed and an attach in a new untitled chat bannered. `ChatFeature.State
 .awaitsFirstPersist` tracks that window: it starts false and is set by every `session.create`
-handshake (`.sessionResult`) — a new chat, the foreground not-found recreate and the branch
-degrade (a primed branch never handshakes; the #34 branch bookkeeping owns its window). It is
+handshake (`applySessionCreated`) — a new chat's, which runs on its FIRST SEND (r11,
+`.firstSendCreated`; or on a chip tap the agent can't serve session-less,
+`.pickerSessionCreated`), the foreground not-found recreate and the branch degrade
+(`.sessionResult`; a primed branch never handshakes; the #34 branch bookkeeping owns its
+window). Before that send a new chat has no session at all, so there is nothing to heal. It is
 cleared only on positive evidence of a row: the first `message.start`, or a hydrate carrying
 server history or `running == true`. An empty hydrate and a heal's `.liveSessionIDRefreshed`
 keep it, because upstream's `_resume_live_unpersisted` also resumes a still-live row-less

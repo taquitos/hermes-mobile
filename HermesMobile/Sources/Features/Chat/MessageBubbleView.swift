@@ -10,6 +10,9 @@ struct MessageBubbleView: View {
   var copiedToken: String?
   var tokenPrefix: String = ""
   var onCopyCode: ((_ text: String, _ token: String) -> Void)?
+  /// Selection "Quote" plumbing, forwarded to `MarkdownText` for assistant messages only
+  /// (the caller passes it only for a final reply — never interim commentary).
+  var onQuote: ((String) -> Void)?
   /// Raw bytes of images the user attached to this message (#8), shown as thumbnails.
   var attachmentImages: [Data] = []
   /// Loads a host-path image segment (the `MEDIA:` shape) over the gateway; forwarded to
@@ -30,6 +33,7 @@ struct MessageBubbleView: View {
               copiedToken: copiedToken,
               tokenPrefix: tokenPrefix,
               onCopyCode: onCopyCode,
+              onQuote: onQuote,
               loadHostImage: loadHostImage
             )
             .frame(maxWidth: .infinity, alignment: .leading)

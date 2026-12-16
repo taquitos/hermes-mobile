@@ -468,6 +468,7 @@ public struct AppFeature {
   @Dependency(\.backgroundTask) var backgroundTask
   @Dependency(\.chatSnapshot) var chatSnapshot
   @Dependency(\.debugLog) var debugLog
+  @Dependency(\.networkPath) var networkPath
   @Dependency(\.widgetMirror) var widgetMirror
   @Dependency(\.liveActivity) var liveActivity
   @Dependency(\.date) var date
@@ -537,7 +538,7 @@ public struct AppFeature {
         let connection = ServerConnection(baseURL: url, auth: session)
         return .merge(
           observers,
-          .run { [rest, keychain, bearerTokens, debugLog] send in
+          .run { [rest, keychain, bearerTokens, debugLog, networkPath] send in
             // Bearer restore (#19) must happen BEFORE the probe: a `.bearer` connection
             // resolves its `Authorization` header through the token store, so probing an
             // unseeded store sends the request with no credentials at all and 401s a
@@ -551,7 +552,9 @@ public struct AppFeature {
               // A dead refresh token surfaces here as `RESTError.unauthorized` (the store
               // maps the 401 verdict), so it takes the existing credentials-verdict branch
               // in `.autoConnectFailed` — the #62 routing rule needs no bearer carve-out.
-              let failure = ConnectionFailure(error, step: .sessionsProbe)
+              // An `.offline` failure is refined by the network path (#205) BEFORE it is
+              // logged, so the `connect.failed` line says when the phone was online.
+              let failure = await networkPath.refine(ConnectionFailure(error, step: .sessionsProbe))
               debugLog.note(ConnectionFailure.logType, failure.detail)
               await send(.autoConnectFailed(connection, failure))
             }
@@ -578,7 +581,8 @@ public struct AppFeature {
         // onboarding (which, in password mode, would demand a password that never expired just
         // because the VPN was off).
         state.connectionFailed = ConnectionFailedFeature.State(
-          connection: connection, reason: failure.reason, details: failure.detail
+          connection: connection, reason: failure.reason, details: failure.detail,
+          networkPathSatisfied: failure.networkPathSatisfied
         )
         return .none
 
@@ -780,11 +784,14 @@ public struct AppFeature {
           )
         }
         // Behind the re-auth modal the chat still seats (it resumes with the re-auth), but
-        // never with a hot mic or a picker the user can't see.
+        // never with a hot mic or a picker the user can't see — nor a keyboard (#187). Focus is
+        // judged on the INTENT: a launch-action intent never focuses, even when the action
+        // itself is withheld.
         return reduceCreateSession(
           &state,
           composerText: nil,
-          launchAction: state.reauth == nil ? intent.launchAction : nil
+          launchAction: state.reauth == nil ? intent.launchAction : nil,
+          focusesComposer: intent.launchAction == nil && state.reauth == nil
         )
 
       case let .onboarding(.delegate(.connected(connection))):
@@ -803,8 +810,9 @@ public struct AppFeature {
         return reduceOpenSession(&state, session: session, profileName: home.scopedProfileName)
 
       case let .home(.delegate(.createSession(initialComposerText))):
+        // A prefilled chat (push "Ask agent") is not pristine, so its focus token stays nil.
         return reduceCreateSession(
-          &state, composerText: initialComposerText, launchAction: nil
+          &state, composerText: initialComposerText, launchAction: nil, focusesComposer: true
         )
 
       case let .fillLiveChat(chat):
@@ -1099,6 +1107,16 @@ public struct AppFeature {
         guard !running, state.isChatDetached, let chat = state.liveChat, !chat.hasQueuedWork
         else { return listUpdate }
         return .concatenate(listUpdate, teardownSlot())
+
+      case .liveChat(.delegate(.firstSendStopped)):
+        // A new chat's first send (r11) failed before any turn started. If the user popped
+        // during it, `chatViewDisappeared` kept the slot alive (`isSending` was set); now that
+        // nothing runs, apply the same detached-slot policy as `runningChanged(false)` above —
+        // it can't come through there, since a failed create leaves no session id. A slot
+        // still on screen is untouched (the draft stays for the retry).
+        guard state.isChatDetached, let chat = state.liveChat, !chat.isRunning, !chat.hasQueuedWork
+        else { return .none }
+        return teardownSlot()
 
       case let .liveChat(.delegate(.removeSession(removal))):
         // The open chat's ⋯ menu Archive/Delete was CONFIRMED. The round-trip runs HERE,
@@ -1550,8 +1568,11 @@ public struct AppFeature {
   /// `launchAction` is the intent's one-shot request (`LaunchIntent.launchAction`), `nil` for a
   /// plain new chat. It is a one-shot `pendingLaunchAction` on the chat, consumed at its first
   /// `.task` — or `.startLaunchAction` on the reused-seat path, whose slot has already started.
+  /// `focusesComposer` (#187) marks a deliberate new chat: the seat gets a one-shot
+  /// `composerFocusRequest` (a fresh value on a reused seat) so the keyboard rises.
   private func reduceCreateSession(
-    _ state: inout State, composerText: String?, launchAction: LaunchAction?
+    _ state: inout State, composerText: String?, launchAction: LaunchAction?,
+    focusesComposer: Bool
   ) -> Effect<Action> {
     guard let home = state.home else { return .none }
     // "New session" over a slot the list would rebuild identically (`isReusableNewChat`
@@ -1565,6 +1586,14 @@ public struct AppFeature {
     if let chat = state.liveChat, Self.isReusableNewChat(chat, for: home) {
       state.liveChat?.composerText = composerText ?? ""
       state.liveChat?.attachments = []
+      if focusesComposer {
+        state.liveChat?.requestComposerFocus()
+      } else {
+        // Withdraw any one-shot request still pending from an earlier seat (a prefilled
+        // "Ask agent" never surfaced its token): the cleared draft would otherwise turn the
+        // chat pristine and raise the keyboard over a camera/photos/dictation launch.
+        state.liveChat?.composerFocusRequest = nil
+      }
       if state.isChatDetached {
         state.path.append(ChatScreen.State(sessionKey: chat.sessionKey))
       }
@@ -1574,6 +1603,9 @@ public struct AppFeature {
     // agent to install") seeds the composer draft but is NOT auto-sent.
     var chat = newChat(for: home, composerText: composerText ?? "")
     chat.pendingLaunchAction = launchAction
+    if focusesComposer {
+      chat.requestComposerFocus()
+    }
     guard state.liveChat != nil else {
       seatLiveChat(chat, into: &state)
       return .none
@@ -1804,11 +1836,10 @@ public struct AppFeature {
   /// under the list's currently-selected profile, with no surfaced failure. "New session"
   /// over such a seat resets the composer instead of redialling.
   ///
-  /// The banner clause is what keeps the shortcut honest: a seat whose `session.create`
-  /// failed keeps `liveSessionID == nil` with `hasRequestedSession` still true, so it can
-  /// neither send nor retry until the socket drops — a composer reset would leave the user
-  /// tapping "New session" on a dead chat. Any other banner sends it down the same real
-  /// refill, which costs one redial and clears the failure.
+  /// The banner clause is what keeps the shortcut honest: a seat showing a failure (a first
+  /// send whose `session.create` failed — r11 — or a dropped connection) gets the real refill,
+  /// which costs one redial and clears the failure, instead of a composer reset that would
+  /// leave the user tapping "New session" on a chat still showing the error.
   ///
   /// The connection is deliberately NOT compared: it is not part of "which chat the list
   /// would seat", and a same-user re-auth refreshes the list's copy alongside the chat's.
@@ -1979,7 +2010,8 @@ public struct AppFeature {
         reduceCreateSession(
           &state,
           composerText: nil,
-          launchAction: replaysLaunchAction ? intent.launchAction : nil
+          launchAction: replaysLaunchAction ? intent.launchAction : nil,
+          focusesComposer: intent.launchAction == nil && state.reauth == nil
         )
       )
     }

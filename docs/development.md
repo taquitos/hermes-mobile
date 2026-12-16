@@ -67,8 +67,8 @@ make snapshot-record  # re-record SwiftUI snapshot baselines
   date so the images are deterministic. Session-list snapshots also pin the section
   calendar via `SessionListFeature.State(calendar:)` (UTC, `en_US`, Monday-first), or the
   date-section headers would follow the simulator's time zone and week start;
-  `deviceImage(height:)` renders a list taller than one screen. The suite passes clean
-  (407 of 407) on iOS 26 / iPhone 17 Pro, so any failure is a real signal; a PR that
+  `deviceImage(height:)` renders a list taller than one screen. On iPhone 18 Pro / iOS 27.2
+  `make snapshot` is clean (429 of 429), so any failure is a real signal; a PR that
   changes a view re-records that view's baselines itself. If a future runtime drifts
   again, judge by render size first (a size mismatch is a real regression; equal size with
   a small pixel residual is drift), and land the re-record as its own commit.
@@ -219,9 +219,24 @@ are capped at 2 per account.
 
 ## TestFlight distribution
 
-Distribution runs through the `asc` CLI (the `hermes` profile). Bump the
-`currentProjectVersion` constant in `Project.swift` (it sets `CURRENT_PROJECT_VERSION` on
-the app and the extension alike), then archive → export with **manual** signing → upload:
+```sh
+make testflight               # bump, archive, export, upload (internal testers only)
+NO_UPLOAD=1 make testflight   # the same, stopping before the upload
+```
+
+First-time setup: copy `scripts/testflight.env.example` to `scripts/testflight.local.env`
+(gitignored) and fill in the ids, key path and profile names. Without that file the script
+reads `~/.config/hermes-mobile/testflight.env` (`$XDG_CONFIG_HOME` honoured), so a fresh clone
+or worktree (the CM deploy) finds the config too; `TESTFLIGHT_ENV` overrides both. The script takes the next
+build number from App Store Connect, writes it to `Project.swift` (commit that yourself),
+uses the blue TestFlight icon, and keeps each build's archive, IPA and logs in
+`build/testflight/<build>/`. It refuses uncommitted changes unless `ALLOW_DIRTY=1`, and
+never retries a failed upload. External testers need a separate `asc … builds add-groups`.
+
+What it runs, for doing it by hand: distribution goes through the `asc` CLI (the `hermes`
+profile). Bump the `currentProjectVersion` constant in `Project.swift` (it sets
+`CURRENT_PROJECT_VERSION` on the app and the extension alike), then archive → export with
+**manual** signing → upload:
 
 ```sh
 # 1. archive (Release, generic iOS) with automatic signing

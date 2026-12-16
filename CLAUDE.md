@@ -129,7 +129,8 @@ bullets below are the compressed rules.
   only with a `ServerProbe` and connects to the URL that answered (the `:9119` fallback is what's
   saved); popping it cancels its effects (that abandons OAuth). Probe failures are a typed
   `ProbeFailure` from `probeStatus` — never widen `RESTError`. Local Network gets a card hint
-  line, no explainer or detection (TN3179). Details: `docs/features/onboarding.md`.
+  line, no explainer or detection (TN3179); offline on a satisfied path (`NetworkPathClient`)
+  reads as iOS blocking it (#205). Details: `docs/features/onboarding.md`.
 - **Login help**: the `AgentSetupGuideView` sheet is the single connection-help surface
   (Welcome, the Server step, each failure card, the retry screen — view-local `@State`, never
   reducer state). Keep the README quick-start (incl. the Hermes Cloud copy) and the sheet
@@ -189,6 +190,13 @@ bullets below are the compressed rules.
   && (storedSessionID == nil || hasHydrated)`), never view-derived. `hasHydrated` is set on
   `applyActivate` AND the `session.create` handshake so a resumed chat waiting on history
   never flashes the hero; `ChatEmptyHeroView` is display-only with ONE tagline constant.
+- **A new plain chat creates its server session on the FIRST SEND, never on open (r11)**:
+  `.ready` sends only the session-less `commands.catalog`; `needsFirstCreate` (`status == .ready
+  && liveSessionID == nil && isUnpromptedNewChat`) is the ONE exception to `canSend`'s live-id
+  gate (branches and resumed chats never qualify). The send runs `session.create` → (catalog for a
+  command-shaped draft) → pending model / effort picks through the normal pick routing, each
+  awaited → `submitDraft`; any failure stops it with the draft kept. Session-less params come
+  from `GatewayParams.sessionless`. Details: `docs/features/model-picker.md`.
 - **The chat column is capped at `ChatLayout.readableMaxWidth` (760) on the OUTER
   container only** — `.frame(maxWidth:)` + `.frame(maxWidth: .infinity)` on `ChatView`'s
   outer `VStack`; phone widths are below it (compact unchanged); never on table cells
@@ -393,9 +401,13 @@ bullets below are the compressed rules.
 
 - Device-local with per-call scoping: the selected profile *name* persists in
   `PreferencesClient`; never `POST /api/profiles/active` (mutates the server default
-  for all clients). Thread the literal name (incl. `"default"`) into `session.create`/
-  `resume` and session-scoped REST when the profiles API exists, else omit it — omitted =
-  the server's LAUNCH profile, not `"default"` (#114). Search is scoped too (as on desktop).
+  for all clients). Thread the literal name (incl. `"default"`) into `session.create`, every
+  session-scoped gateway RPC and session-scoped REST when the profiles API exists, else omit
+  it — omitted = the server's LAUNCH profile, not `"default"` (#114). Every session-scoped RPC
+  builds its params through `GatewayParams.session` (#212; no `"session_id"` literal in
+  `Features/`): `profile` goes only on methods whose Hermes contract declares it
+  (`profileScopedMethods` — Hermes rejects unknown keys, so never `session.mutate` or the legacy
+  `clarify`/`sudo`/`secret.respond`). Search is scoped too (as on desktop).
   Add-profile is create-then-PUT-soul; selector capability-gated; no per-profile color.
   Profile comparison and the persisted capability verdict: `docs/architecture.md`.
 
@@ -420,7 +432,7 @@ bullets below are the compressed rules.
   (assert `contentSize` vs `bounds`, hosted `sizeThatFits`) — see
   `MarkdownTableLayoutTests.swift` and `ApprovalCardLayoutTests.swift`. Pin
   `.dynamicTypeSize(.large)`, and vary it where a `@ScaledMetric` cap is under test.
-- **`make snapshot` is clean** (407/407), so any failure is a real signal. A view change
+- **`make snapshot` on iPhone 18 Pro / iOS 27.2** is clean (429/429); any failure is a real signal. A view change
   re-records its own baselines in the same PR. If a future runtime drifts, judge by size
   first: differing render size = regression; equal size with small pixel residual = drift,
   re-recorded in its own commit. Details: `docs/development.md`.

@@ -18,6 +18,49 @@ private `selectModel` / `selectReasoning` → `configSet(key:value:previousValue
 single replay, `CLAUDE.md` → "Gateway & session lifecycle"). Done dismisses via
 `@Dependency(\.dismiss)`.
 
+### Before the first send (r11)
+
+A new plain chat has no server session until its first send (`needsFirstCreate`). The chip still
+opens the picker: `ModelPickerFeature.State.sessionID` is nil, and `model.options` goes out
+WITHOUT `session_id` (`GatewayParams.sessionless`: `explicit_only` + the slot's profile — Hermes
+declares `session_id` optional on `ModelOptionsParams` and reads the profile's disk config when
+there is no session). A pick there is held per slot as `pendingModelPick` (model + provider
+slug) / `pendingReasoningPick` — never persisted — and the chip and the sheet's checkmark show
+it at once; the pre-pick value is stashed in `pendingConfigRollback` as its rollback target, and a
+`session.info` meanwhile only updates that target (the pick keeps the chip).
+
+The first send runs `session.create`, then routes the pending model through the SAME
+`selectModel` routing (`routeModelPick`: `config.set` on a normal host, `mutateModel` /
+`session.mutate {operation: model}` on a session-authority host — `isSessionAuthority` comes
+from the ready frame, so it is known before the create), then the pending effort through
+`routeReasoningPick`, each inside the #17 heal and each waiting for the server's accept
+(`advancesFirstSend` → `.firstSendAdvance`) before the next step; only then attachments upload
+and `prompt.submit` goes out. A failed write (`.configSetFailed`) or a `confirmation_required`
+answer stops the send: the usual rollback + banner (an effort pick that never went out rolls
+back with the model), the composer and attachments kept, the created session kept for the retry
+(which then sends on it, no second create). The #81 rollback and the 4002 latch apply unchanged.
+`selectModel` / `selectReasoning` refuse while the first send runs (`firstSendPhase`).
+The draft is saved at the Send tap (`firstSendDraft`, r11#04): the composer stays editable while
+the pipeline runs, so the submit puts the saved text + attachments into the composer and sends
+THEM — anything typed, attached or cleared meanwhile never changes the first prompt. Those late
+edits are held aside (`firstSendLateEdits`) and come back once the submit is done with the
+composer (at once for text/slash, after the upload for attachments): minus the sent text when they
+start with it, or merged with the kept draft when an attachment submit fails — never lost. A stop
+before the submit refills an emptied composer from the saved draft.
+The final step also stops (draft and session kept) when the socket left `.ready` while a pick
+was in flight (banner as for a dropped create; `canSend` itself ignores `status`) or `canSend`
+is false (a paste still loading).
+Any stop of the first send (a failed create, a lost live id, either final-step stop too) emits the id-less `Delegate.firstSendStopped`:
+a compact chat popped while the send was in flight was kept alive by `isSending`, so `AppFeature`
+then tears the detached slot down (`teardownSlot`, same `hasQueuedWork` guard as
+`runningChanged(false)`); a chat still on screen is untouched.
+
+If the agent refuses the session-less `model.options` (`GatewayError.isSessionRequiredRefusal`:
+invalid params / not found), the sheet stays loading and sends `.delegate(.sessionRequired)`;
+the chat creates the session (`.pickerSessionCreated`, the same bookkeeping as any create,
+pending picks flushed) and hands the sheet the id (`.sessionCreated`), which reloads scoped to
+it. That chip tap is the only pre-send path that creates a session early.
+
 ### Who owns what
 
 - **`ModelPickerFeature`** owns only the sheet's own state: the `model.options` load

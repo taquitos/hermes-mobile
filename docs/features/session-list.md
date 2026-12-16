@@ -74,7 +74,7 @@ binding). Typing still drives the 300 ms debounced search via the `searchQuery` 
 
 **The load fetches two source-scoped slices, never one shared page** (desktop parity): the
 interactive list with `exclude_sources=cron`, then up to 50 cron runs with `source=cron`
-(`SessionSourceFilter`, both endpoints), merged by id into `sessions` (`mergeSessionSlices`).
+(`SessionSourceFilter`, both endpoints), both sending `min_messages=1` as the desktop does so untouched new chats never appear (#213). This app no longer makes such sessions (a new chat's `session.create` runs on its first send, r11), but the filter stays: other clients and older builds of this one still create empty sessions on open, merged by id into `sessions` (`mergeSessionSlices`).
 Cron runs are always the newest rows, so in one 50-row page a busy job crowded real
 conversations out of the window — the list showed a handful while desktop showed dozens. An
 agent that predates the parameters returns the same unscoped page twice, which merges back to
@@ -330,7 +330,10 @@ Archive, restore, list rename, pin, unread and delete therefore all go through O
 ## Branch nesting is display-only (#34)
 
 `parent_session_id` decodes leniently from REST onto `Session.parentSessionID`
-(`trimmedNonEmpty`); pure `flattenSessionsWithBranches` (desktop algorithm — sibling recency
+(`trimmedNonEmpty`). Nesting follows the fork parent `Session.forkParentID` (desktop
+`forkParentId`): `_reset_from` gives none, else `_branched_from`, else `parent_session_id` — so
+/new and rotation resets render as top-level siblings, not a branch chain (#186; both keys decode
+tolerantly, a wrong type reads as nil). Pure `flattenSessionsWithBranches` (desktop algorithm — sibling recency
 sort, group-recency lift, recursion, cycle-safe, trailing sweep, **`byVisibleID` lineage
 aliasing**: `_lineage_root_id` → `Session.lineageRootID` keeps a branch nested after its parent
 auto-compresses and the row id rotates to the continuation tip) runs per rendered lane (pinned /

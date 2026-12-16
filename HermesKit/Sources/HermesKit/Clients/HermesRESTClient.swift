@@ -462,6 +462,8 @@ public extension HermesRESTClient {
           .init(name: "limit", value: String(limit)),
           .init(name: "offset", value: String(offset)),
           .init(name: "order", value: order.rawValue),
+          // Without it the server lists untouched new chats (and marks them active) — #213.
+          .init(name: "min_messages", value: "1"),
         ] + source.queryItems)
         let response: SessionsResponse = try await get(url, auth: authFor(conn), session: session)
         return response.sessions.map(\.asSession)
@@ -1270,6 +1272,13 @@ private struct AuthProvidersResponse: Decodable {
   enum CodingKeys: String, CodingKey { case providers }
 }
 
+/// A string that reads as `nil` when the JSON value has the wrong type, so a malformed
+/// optional field never fails the whole row's decode.
+struct LenientString: Decodable {
+  let value: String?
+  init(from decoder: Decoder) throws { value = try? String(from: decoder) }
+}
+
 // `internal` so sibling clients (e.g. `HermesProfileClient`'s scoped-session list,
 // which returns rows in the same shape) can reuse the decoding.
 struct SessionListDTO: Decodable {
@@ -1286,6 +1295,8 @@ struct SessionListDTO: Decodable {
   let source: String?
   let parentSessionID: String?
   let lineageRootID: String?
+  let resetFrom: LenientString?
+  let branchedFrom: LenientString?
   let model: String?
 
   enum CodingKeys: String, CodingKey {
@@ -1299,6 +1310,10 @@ struct SessionListDTO: Decodable {
     // Present only on compression-projected rows: the ORIGINAL id the row had before the
     // server projected it forward to its continuation tip (branch nesting aliases on it).
     case lineageRootID = "_lineage_root_id"
+    // Fork-parent markers (#186): `_reset_from` = a /new or rotation reset (a sibling, not a
+    // branch); `_branched_from` = an explicit branch. Decoded tolerantly (wrong type → nil).
+    case resetFrom = "_reset_from"
+    case branchedFrom = "_branched_from"
   }
 
   var asSession: Session {
@@ -1316,7 +1331,9 @@ struct SessionListDTO: Decodable {
       source: source,
       parentSessionID: parentSessionID?.trimmedNonEmpty,
       lineageRootID: lineageRootID?.trimmedNonEmpty,
-      model: model?.nonEmpty
+      model: model?.nonEmpty,
+      resetFromSessionID: resetFrom?.value?.trimmedNonEmpty,
+      branchedFromSessionID: branchedFrom?.value?.trimmedNonEmpty
     )
   }
 }

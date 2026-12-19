@@ -213,11 +213,23 @@ final class ComposerSnapshotTests: SnapshotTestCase {
     .frame(width: 390)
   }
 
-  /// A long model name with `medium` effort at 320 pt (#192), top to bottom: with only mic +
-  /// send the toolbar stays one row and the MODEL label truncates while `medium` stays on one
-  /// line; with every control showing (usage ring, approval bolt, read-aloud, paperclip) there
-  /// is no room for the chip in the row, so chip + ring take their own line above the buttons
-  /// instead of wrapping the effort or pushing the buttons out of the composer.
+  /// On a compact phone the usage ring and all five actions must stay next to the model
+  /// picker. The selected model and reasoning level remain available in the picker.
+  func testComposer_fullToolbarOnCompactPhone() {
+    let view = ComposerView(
+      text: .constant(""), isSending: false, canSend: false,
+      model: "GLM-5.3-Flash-EXL3", reasoningEffort: "none",
+      usage: Usage(contextUsed: 20_000, contextMax: 100_000, contextPercent: 20),
+      approvalMode: .off,
+      onModelTap: {}, onSend: {}, onInterrupt: {}
+    )
+    .environment(\.dynamicTypeSize, .large)
+    .frame(width: 373)
+    assertSnapshot(of: view, as: componentImage(appearance: .light))
+  }
+
+  /// At 320 points the picker shows the reasoning level when only the mic and send buttons
+  /// are present. When all controls are visible, the model name gets the available space.
   func testComposer_narrowChipKeepsEffortOnOneLine() {
     let model = "anthropic/claude-sonnet-4-6-20260514"
     let view = VStack(spacing: 20) {

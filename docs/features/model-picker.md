@@ -245,19 +245,21 @@ effort page — no prettified `XHigh`/`Ultra` forms.
 
 ### The chip on a narrow row (#192)
 
-Only the model label in the chip truncates; the `·`, the effort and the chevron are
-`fixedSize`, so the effort never wraps (`medi-um`, or one letter per line in a narrow window).
-The composer toolbar is `ComposerToolbarLayout`: one row while the chip can still show
-`modelLabelFloor` (48 pt, scaled) of the model name beside every control, otherwise the chip and
-usage ring take their own line above the buttons. `IdealWidthCap` reports the floor as the
-label's ideal width so the layout judges the row by a truncated label, while the row still
-shows the full name when there is room. It is a measured `Layout` on purpose: a `ViewThatFits`
-version looped the hosted chat's layout with the keyboard up
-(`ApprovalCardLayoutTests.testRaisingACardHandsTheKeyboardBack` hung). At accessibility text
-sizes the toolbar stays one row and the effort truncates instead: a second row there took the
-height a raised approval card needs for its command
-(`testTheCommandIsWhatTheViewportOpensOnAtAccessibilitySizes`). With the usage ring, approval bolt and read-aloud
-toggle all showing, a 390 pt phone and `medium` already take the two-row shape.
+The model picker, context ring and action buttons share one row. `ComposerToolbarLayout`
+measures the buttons first. It can reduce the gap between the groups from 32 to 8 points
+to leave more room for the model name. The toolbar icons scale up to `xLarge` and the picker
+label up to `xxLarge` so the controls fit at 320 points. These limits only apply to the
+toolbar. The message field, menus and popovers keep the user's text size.
+
+The picker shows the reasoning level when it can also show a useful part of the model name.
+When space is tight, the picker shows just the model name and chevron. VoiceOver still reads
+the full name and level. Tapping the picker opens both settings as usual.
+
+Keep a single set of buttons and popovers mounted as the keyboard opens. Switching between
+copies with `ViewThatFits` can cause a layout loop as the keyboard and approval card resize
+the chat. The composer snapshots cover 320 and 373 point
+windows. `ChatColumnLayoutTests` checks that adding the ring and approval button leaves the
+same height for the transcript.
 
 ## The capability gate is reactive, not a probe
 

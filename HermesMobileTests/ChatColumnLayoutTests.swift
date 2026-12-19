@@ -135,10 +135,8 @@ final class ChatColumnLayoutTests: XCTestCase {
   /// "In portrait the text spills off the screen on both sides" (#191): with every composer
   /// control showing, the toolbar's rigid row made the column 341pt wide at the default text size
   /// and 380pt at xxxLarge, so a 320pt (Display Zoom) or 375pt screen centered a column wider
-  /// than itself. `ComposerView`'s toolbar layout (#192) reports the width it is offered —
-  /// wrapping the buttons to a second row below accessibility sizes, keeping one row (the effort
-  /// truncating) at them — so the column is now the window at every phone width and text size
-  /// measured, including the accessibility sizes where the row stays single.
+  /// than itself. The toolbar now uses the offered width and shortens the picker label
+  /// when the actions and usage ring need more room.
   ///
   /// Measured on the single-`HStack` toolbar (before #192), the column was 341pt at 320 / large,
   /// 380pt at 320 and 375 / xxxLarge, and 409pt at 375 / AX1.
@@ -157,6 +155,21 @@ final class ChatColumnLayoutTests: XCTestCase {
       let composer = chat.composer.convert(chat.composer.bounds, to: nil)
       XCTAssertGreaterThanOrEqual(composer.minX, 0, "\(width)pt at \(dynamicType)")
       XCTAssertLessThanOrEqual(composer.maxX, width, "\(width)pt at \(dynamicType)")
+    }
+  }
+
+  /// As usage and approval mode arrive, the composer should keep the same height and leave
+  /// the same space for messages. A second toolbar row would move the transcript's bottom up.
+  @MainActor
+  func testShowingUsageAndApprovalModeKeepsTheToolbarOnOneLine() throws {
+    for width: CGFloat in [320, 373, 390, 430] {
+      let size = CGSize(width: width, height: 693)
+      let basic = try hostedChat(window: size)
+      let full = try hostedChat(window: size, configure: Self.everyControl)
+      XCTAssertEqual(
+        full.transcript.bounds.height, basic.transcript.bounds.height, accuracy: 1,
+        "Adding the ring and approval button must keep the same transcript height at \(width) points"
+      )
     }
   }
 
@@ -254,7 +267,11 @@ final class ChatColumnLayoutTests: XCTestCase {
       $0.continuousClock = ImmediateClock()
     }
     let controller = UIHostingController(
-      rootView: NavigationStack { ChatView(store: store) }.dynamicTypeSize(dynamicType)
+      rootView: NavigationStack {
+        // The fixture width represents usable space. On the iPhone Duo, the navigation
+        // controller can reserve another 88 points on the right inside this test window.
+        ChatView(store: store).ignoresSafeArea(.container, edges: .horizontal)
+      }.dynamicTypeSize(dynamicType)
     )
     let window = UIWindow(frame: CGRect(origin: .zero, size: size))
     window.rootViewController = controller

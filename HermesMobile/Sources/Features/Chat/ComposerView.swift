@@ -67,13 +67,8 @@ struct ComposerView: View {
   /// never paste) stay unchanged.
   var onPasteImages: (PickedBatch) -> Void = { _ in }
 
-  /// The least of the model name the one-row toolbar must still show ("claude…") before it
-  /// falls back to two rows (#192). Scales with the chip's footnote text.
+  /// Reserve enough space to recognize the model before showing the reasoning level beside it.
   @ScaledMetric(relativeTo: .footnote) private var modelLabelFloor: CGFloat = 48
-  /// At accessibility text sizes height is the scarce resource (a raised prompt card shares the
-  /// fixed region with the composer), so the toolbar never takes a second row there and the
-  /// effort truncates instead of holding its width.
-  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     Group {
@@ -108,11 +103,7 @@ struct ComposerView: View {
         onPasteImages: onPasteImages
       )
 
-      // One row while the chip keeps at least `modelLabelFloor` of its model name beside every
-      // control; otherwise (#192: a narrow window with the usage ring, approval bolt and
-      // read-aloud toggle all showing) the chip and ring take their own line above the
-      // buttons, instead of the chip wrapping its effort or pushing the buttons out.
-      ComposerToolbarLayout(allowsTwoRows: !dynamicTypeSize.isAccessibilitySize) {
+      ComposerToolbarLayout {
         HStack(spacing: 12) {
           // The chip claims its width before the ring, so the model name shows in full when
           // there's room (it truncated even with space to spare otherwise).
@@ -120,11 +111,19 @@ struct ComposerView: View {
             .layoutPriority(1)
           if let usage { ContextUsageRing(usage: usage) }
         }
-        HStack(spacing: 12) { composerButtons }
+        HStack(spacing: buttonSpacing) { composerButtons }
       }
     }
   }
 
+  // The ring and all five actions together leave very little room on a narrow phone.
+  // Keep the button images at their usual size and reclaim space between them.
+  private var buttonSpacing: CGFloat {
+    usage?.tokenLabel != nil && approvalMode != nil && showsAutoSpeak && attachmentsSupported ? 8 : 12
+  }
+
+  // Limit growth on the toolbar icons so all five actions fit with the ring at 320 points.
+  // The attachment menu, approval popover and message field keep the user's text size.
   @ViewBuilder
   private var composerButtons: some View {
     if approvalMode != nil { approvalModeButton }
@@ -153,6 +152,7 @@ struct ComposerView: View {
     } label: {
       Image(systemName: "paperclip")
         .font(.title3)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .foregroundStyle(.secondary)
     }
     // Menu tints its label with the accent by default; pin it to match the mic button.
@@ -171,6 +171,7 @@ struct ComposerView: View {
         Image(systemName: "speaker.slash").opacity(autoSpeak ? 0 : 1)
       }
       .font(.title3)
+      .dynamicTypeSize(...DynamicTypeSize.xLarge)
     }
     .foregroundStyle(autoSpeak ? AnyShapeStyle(Color.hermesAccent) : AnyShapeStyle(.secondary))
     .accessibilityLabel(autoSpeak ? "Stop reading replies aloud" : "Read replies aloud")
@@ -217,31 +218,33 @@ struct ComposerView: View {
 
   private var modelChip: some View {
     Button(action: onModelTap) {
-      // Only the model label gives way on a narrow row (#192): the effort, separator and
-      // chevron hold their ideal width, so the effort never wraps ("medi-um") and the chip's
-      // floor is the effort itself, never a sliver.
       HStack(spacing: 5) {
-        IdealWidthCap(cap: modelLabelFloor) {
+        ModelLabelLayout(nameFloor: modelLabelFloor) {
           Text(modelLabel)
-            .lineLimit(1)
-        }
-        if let effort = reasoningEffort, !effort.isEmpty {
-          Text("·").foregroundStyle(.tertiary)
+          if let effort = reasoningEffort, !effort.isEmpty {
+            HStack(spacing: 5) {
+              Text("·").foregroundStyle(.tertiary)
+              Text(effort)
+            }
             .fixedSize()
-          Text(effort)
-            .lineLimit(1)
-            .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: false)
+            .frame(minWidth: 0, maxWidth: .infinity)
+            .clipped()
+          }
         }
         Image(systemName: "chevron.up.chevron.down").font(.caption2)
           .fixedSize()
       }
+      .lineLimit(1)
       .font(.footnote.weight(.medium))
+      .dynamicTypeSize(...DynamicTypeSize.xxLarge)
       .foregroundStyle(.secondary)
       .padding(.horizontal, 10)
       .padding(.vertical, 6)
       .background(.quaternary, in: Capsule())
     }
     .buttonStyle(.plain)
+    .accessibilityLabel(Text(modelLabel))
+    .accessibilityValue(Text(reasoningEffort ?? ""))
   }
 
   private var approvalModeButton: some View {
@@ -250,6 +253,7 @@ struct ComposerView: View {
     } label: {
       Image(systemName: approvalMode == .off ? "bolt.fill" : "bolt")
         .font(.title3)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
         .foregroundStyle(approvalMode == .off ? Color.hermesAccent : .secondary)
     }
     .buttonStyle(.plain)
@@ -270,7 +274,9 @@ struct ComposerView: View {
 
   private var voiceButton: some View {
     Button(action: onVoiceTap) {
-      Image(systemName: "mic.fill").font(.title3)
+      Image(systemName: "mic.fill")
+        .font(.title3)
+        .dynamicTypeSize(...DynamicTypeSize.xLarge)
     }
     .foregroundStyle(.secondary)
   }
@@ -282,6 +288,7 @@ struct ComposerView: View {
       // back, so interrupt stays reachable while a draft is parked in the field.
       Button(action: onInterrupt) {
         Image(systemName: "stop.circle.fill").font(.title)
+          .dynamicTypeSize(...DynamicTypeSize.xLarge)
       }
       .foregroundStyle(.red)
       .accessibilityLabel("Stop")
@@ -290,6 +297,7 @@ struct ComposerView: View {
       // branches on `isSending`/`slashExecInFlight`, the view just submits.
       Button(action: onSend) {
         Image(systemName: "arrow.up.circle.fill").font(.title)
+          .dynamicTypeSize(...DynamicTypeSize.xLarge)
       }
       .foregroundStyle(Color.hermesAccent)
       .disabled(!(canSend || canQueue))
@@ -303,82 +311,76 @@ struct ComposerView: View {
   }
 }
 
-/// The composer toolbar (#192): subview 0 is the chip group (model chip + usage ring), subview 1
-/// the buttons. One row — chip group leading, buttons trailing, at least `minGap` apart — while
-/// the chip group's IDEAL width fits beside the buttons; otherwise the chip group takes its own
-/// line above the trailing-aligned buttons. The chip's ideal width already has its model label
-/// capped by `IdealWidthCap`, so the one-row test means "at least the label floor still shows".
-/// A measured `Layout`, not `ViewThatFits`: the latter, holding two copies of the row, looped
-/// the hosted chat's layout with the keyboard up.
+/// Keep the model picker, usage ring and actions on one line. The buttons keep their size.
+/// On narrow phones, reduce the space between the groups before shortening the picker label.
+/// Measuring one set of controls avoids rebuilding the toolbar during keyboard layout.
 private struct ComposerToolbarLayout: Layout {
-  /// False keeps one row whatever the width (accessibility text sizes); the chip then gets
-  /// whatever the buttons leave.
-  var allowsTwoRows = true
-  /// The old row's gap: two 12 pt stack spacings around an 8 pt minimum `Spacer`.
-  var minGap: CGFloat = 32
-  var rowSpacing: CGFloat = 10
+  private let preferredGap: CGFloat = 32
+  private let minimumGap: CGFloat = 8
 
-  private func fitsOneRow(_ width: CGFloat, chip: CGSize, buttons: CGSize) -> Bool {
-    !allowsTwoRows || chip.width + minGap + buttons.width <= width
+  private func chipProposal(width: CGFloat, chip: CGSize, buttons: CGSize) -> ProposedViewSize {
+    let available = width - buttons.width
+    let gap = min(preferredGap, max(minimumGap, available - chip.width))
+    return ProposedViewSize(width: max(0, available - gap), height: nil)
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
     guard subviews.count == 2 else { return .zero }
     let buttons = subviews[1].sizeThatFits(.unspecified)
-    let chipIdeal = subviews[0].sizeThatFits(.unspecified)
-    guard let width = proposal.width else {
-      return CGSize(
-        width: chipIdeal.width + minGap + buttons.width,
-        height: max(chipIdeal.height, buttons.height)
-      )
-    }
-    if fitsOneRow(width, chip: chipIdeal, buttons: buttons) {
-      let chip = subviews[0].sizeThatFits(
-        ProposedViewSize(width: max(0, width - buttons.width - minGap), height: nil))
-      return CGSize(width: width, height: max(chip.height, buttons.height))
-    }
-    let chip = subviews[0].sizeThatFits(ProposedViewSize(width: width, height: nil))
-    return CGSize(width: width, height: chip.height + rowSpacing + buttons.height)
+    let ideal = subviews[0].sizeThatFits(.unspecified)
+    let width = proposal.width ?? ideal.width + preferredGap + buttons.width
+    let chip = subviews[0].sizeThatFits(chipProposal(width: width, chip: ideal, buttons: buttons))
+    return CGSize(width: width, height: max(chip.height, buttons.height))
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
     guard subviews.count == 2 else { return }
     let buttons = subviews[1].sizeThatFits(.unspecified)
-    let chipIdeal = subviews[0].sizeThatFits(.unspecified)
-    if fitsOneRow(bounds.width, chip: chipIdeal, buttons: buttons) {
-      subviews[0].place(
-        at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
-        proposal: ProposedViewSize(width: max(0, bounds.width - buttons.width - minGap), height: nil))
-      subviews[1].place(
-        at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing,
-        proposal: ProposedViewSize(buttons))
-    } else {
-      subviews[0].place(
-        at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading,
-        proposal: ProposedViewSize(width: bounds.width, height: nil))
-      subviews[1].place(
-        at: CGPoint(x: bounds.maxX, y: bounds.maxY), anchor: .bottomTrailing,
-        proposal: ProposedViewSize(buttons))
-    }
+    let ideal = subviews[0].sizeThatFits(.unspecified)
+    subviews[0].place(
+      at: CGPoint(x: bounds.minX, y: bounds.midY), anchor: .leading,
+      proposal: chipProposal(width: bounds.width, chip: ideal, buttons: buttons))
+    subviews[1].place(
+      at: CGPoint(x: bounds.maxX, y: bounds.midY), anchor: .trailing,
+      proposal: ProposedViewSize(buttons))
   }
 }
 
-/// Reports at most `cap` as its single subview's IDEAL width (an unspecified width proposal)
-/// and passes every concrete proposal straight through, so `ComposerToolbarLayout` judges the
-/// one-row fit by a truncated model label while the row still lays the label out at full width
-/// when there is room (#192).
-private struct IdealWidthCap: Layout {
-  let cap: CGFloat
+/// The picker shows the reasoning level only when the whole level and a useful part of
+/// the model name fit. An ideal width request reserves that much space. A real width lets
+/// the name use the rest of the row. Keeping a single label avoids switching views while
+/// the keyboard and approval cards resize the chat.
+private struct ModelLabelLayout: Layout {
+  let nameFloor: CGFloat
+  private let spacing: CGFloat = 5
+
+  private func effortWidth(in width: CGFloat, subviews: Subviews) -> CGFloat {
+    guard subviews.count == 2 else { return 0 }
+    let effort = subviews[1].sizeThatFits(.unspecified).width
+    let minimum = min(nameFloor, subviews[0].sizeThatFits(.unspecified).width)
+    return width >= minimum + spacing + effort ? spacing + effort : 0
+  }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    guard let subview = subviews.first else { return .zero }
-    let size = subview.sizeThatFits(proposal)
-    guard proposal.width == nil else { return size }
-    return CGSize(width: min(size.width, cap), height: size.height)
+    guard let name = subviews.first else { return .zero }
+    let effort = effortWidth(in: proposal.width ?? .infinity, subviews: subviews)
+    let available = proposal.width.map { max(0, $0 - effort) }
+    let size = name.sizeThatFits(ProposedViewSize(width: available, height: nil))
+    let width = available == nil ? min(size.width, nameFloor) : size.width
+    return CGSize(width: width + effort, height: size.height)
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    guard let name = subviews.first else { return }
+    let effort = effortWidth(in: proposal.width ?? bounds.width, subviews: subviews)
+    name.place(
+      at: bounds.origin,
+      proposal: ProposedViewSize(width: max(0, bounds.width - effort), height: bounds.height))
+    if subviews.count == 2 {
+      subviews[1].place(
+        at: CGPoint(x: bounds.maxX, y: bounds.minY), anchor: .topTrailing,
+        proposal: ProposedViewSize(width: max(0, effort - spacing), height: bounds.height))
+    }
   }
 }
 

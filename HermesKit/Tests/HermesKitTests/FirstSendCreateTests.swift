@@ -534,6 +534,125 @@ struct FirstSendCreateTests {
     #expect(store.state.liveSessionID == "live1")
     #expect(store.state.errorBanner == "Couldn’t restore the branch — starting a fresh chat.")
   }
+
+  // MARK: Fork default model for new chats
+
+  /// The model the real gateway returns session-less: the profile's own DeepSeek model on
+  /// `fruitfly`, plus the GLM provider the fork's new-chat default picks from.
+  nonisolated static let glmAwareOptions: JSONValue = .object([
+    "providers": .array([
+      .object([
+        "name": .string("Fruitfly DGX Spark"), "slug": .string("fruitfly"),
+        "models": .array([.string("DeepSeek-V4.1-Flash-1017")]),
+        "authenticated": .bool(true),
+      ]),
+      .object([
+        "name": .string("FruitFly3 GLM-5.3 Flash"), "slug": .string("fruitfly3-glm"),
+        "models": .array([.string("GLM-5.3-Flash-EXL3")]),
+        "authenticated": .bool(true),
+      ]),
+    ]),
+    "model": .string("DeepSeek-V4.1-Flash-1017"),
+    "provider": .string("fruitfly"),
+  ])
+
+  /// A new-chat slot built the way `AppFeature.newChat` builds it: the fork's default model
+  /// is held as an unwritten pre-send pick, so the chip shows GLM before anything connects.
+  private func newChat(profile: String? = "work") -> ChatFeature.State {
+    ChatFeature.State(connection: conn, profileName: profile).applyingNewChatDefaultModel()
+  }
+
+  @Test func newChatStartsWithGLMSelected() async {
+    let calls = LockIsolated<[Call]>([])
+    let store = makeStore(newChat(), calls: calls)
+
+    #expect(store.state.model == "GLM-5.3-Flash-EXL3")
+    #expect(store.state.pendingModelPick == .init(
+      model: "GLM-5.3-Flash-EXL3", providerSlug: "fruitfly3-glm"))
+    #expect(store.state.pendingConfigRollback.keys.contains("model"))
+
+    await openChat(store)
+
+    // Opening writes nothing for the pick: the first send owns the write.
+    #expect(store.state.model == "GLM-5.3-Flash-EXL3")
+    #expect(!calls.value.map(\.method).contains("config.set"))
+    #expect(!calls.value.map(\.method).contains("session.create"))
+  }
+
+  @Test func firstSendWritesTheDefaultModelForThatSessionOnly() async {
+    let calls = LockIsolated<[Call]>([])
+    let store = makeStore(newChat(), calls: calls)
+    await openChat(store, typing: "hello")
+    calls.setValue([])
+
+    await store.send(.composerSubmitted)
+    await settle(store)
+
+    #expect(calls.value.map(\.method) == ["session.create", "config.set", "prompt.submit"])
+    #expect(calls.value[safe: 1]?.params["key"]?.stringValue == "model")
+    #expect(calls.value[safe: 1]?.params["value"]?.stringValue
+      == "GLM-5.3-Flash-EXL3 --provider fruitfly3-glm")
+    #expect(store.state.model == "GLM-5.3-Flash-EXL3")
+  }
+
+  @Test func aUserPickReplacesTheSeededDefault() async {
+    let calls = LockIsolated<[Call]>([])
+    let store = makeStore(newChat(), calls: calls)
+    await openChat(store, typing: "hello")
+    await pickBeforeSend(store, model: "claude-sonnet-4-6")
+    await store.send(.modelPicker(.dismiss))
+    calls.setValue([])
+
+    await store.send(.composerSubmitted)
+    await settle(store)
+
+    #expect(calls.value.map(\.method) == ["session.create", "config.set", "prompt.submit"])
+    #expect(calls.value[safe: 1]?.params["value"]?.stringValue
+      == "claude-sonnet-4-6 --provider anthropic")
+    #expect(store.state.model == "claude-sonnet-4-6")
+  }
+
+  @Test func resumedChatsAndPickedChatsAreNotSeeded() {
+    let resumed = ChatFeature.State(connection: conn, resumeStoredID: "stored1")
+      .applyingNewChatDefaultModel()
+    #expect(resumed.model == nil)
+    #expect(resumed.pendingModelPick == nil)
+
+    var picked = ChatFeature.State(connection: conn, profileName: "work")
+    picked.model = "claude-opus-4-8"
+    picked.pendingModelPick = .init(model: "claude-opus-4-8", providerSlug: "anthropic")
+    let unchanged = picked.applyingNewChatDefaultModel()
+    #expect(unchanged.model == "claude-opus-4-8")
+    #expect(unchanged.pendingModelPick?.model == "claude-opus-4-8")
+  }
+
+  /// Opening the picker on a seeded new chat checks the GLM row, not the profile's DeepSeek
+  /// model the session-less payload reports, and never swaps the chip for that profile model.
+  @Test func pickerChecksTheSeededModelNotTheProfilesModel() async {
+    let calls = LockIsolated<[Call]>([])
+    let store = makeStore(newChat(), calls: calls) { method, params in
+      if method == "model.options" { return Self.glmAwareOptions }
+      return try Self.reply(method, params)
+    }
+    await openChat(store)
+
+    await store.send(.modelChipTapped)
+    await store.send(.modelPicker(.presented(.task)))
+    await settle(store)
+
+    #expect(store.state.model == "GLM-5.3-Flash-EXL3")
+    let options = store.state.modelPicker?.options
+    #expect(options?.currentModel == "DeepSeek-V4.1-Flash-1017")
+    #expect(options?.currentProvider == "fruitfly3-glm")
+    let glmProvider = options?.providers.first { $0.slug == "fruitfly3-glm" }
+    let deepSeekProvider = options?.providers.first { $0.slug == "fruitfly" }
+    #expect(glmProvider != nil && deepSeekProvider != nil)
+    #expect(options?.isCurrent(
+      model: "GLM-5.3-Flash-EXL3", in: glmProvider!, currentModel: store.state.model) == true)
+    #expect(options?.isCurrent(
+      model: "DeepSeek-V4.1-Flash-1017", in: deepSeekProvider!,
+      currentModel: store.state.model) == false)
+  }
 }
 
 private extension Array {

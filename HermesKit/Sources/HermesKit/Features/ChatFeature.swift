@@ -774,6 +774,33 @@ public struct ChatFeature {
       let providerSlug: String?
     }
 
+    /// The model every pristine new chat starts on in this fork. `AppFeature.newChat` is the
+    /// one place that builds a new-chat slot (New session, the regular-width seat, a profile
+    /// reseat) and seeds this pick before the chat connects, so the chip shows GLM as soon as
+    /// the composer paints. The pick is an ordinary held pick (r11): the first send writes it
+    /// with `config.set` right after `session.create`, exactly as a manual pick in the model
+    /// sheet would. Because the value carries a provider slug, the gateway treats the write as
+    /// session-only and the profile's own default model stays what the TUI and other surfaces
+    /// use.
+    static let newChatDefaultModel = PendingModelPick(
+      model: "GLM-5.3-Flash-EXL3", providerSlug: "fruitfly3-glm")
+
+    /// Start this new-chat slot on the fork's default model. Only a plain new chat (the state
+    /// `AppFeature.newChat` builds) is seeded: a resumed session, an attached branch, a
+    /// standing branch seed, or a chat that already carries a model or a held pick keeps what
+    /// it has. The pre-pick model is stored as the rollback target, like a manual pre-send
+    /// pick, so a rejected first write returns the chip to its earlier value.
+    func applyingNewChatDefaultModel() -> Self {
+      guard model == nil, pendingModelPick == nil, !resumesStoredSession,
+        storedSessionID == nil, attachLiveSessionID == nil, branchSeed == nil
+      else { return self }
+      var chat = self
+      chat.pendingConfigRollback.updateValue(chat.model, forKey: "model")
+      chat.model = Self.newChatDefaultModel.model
+      chat.pendingModelPick = Self.newChatDefaultModel
+      return chat
+    }
+
     struct FirstSendDraft: Equatable, Sendable {
       let text: String
       let attachments: [ComposerAttachment]
@@ -3242,9 +3269,15 @@ public struct ChatFeature {
           return .none
         }
         // A new chat before its first send has no session (r11): the sheet loads
-        // `model.options` session-less, and a pick is held as the pending pick.
+        // `model.options` session-less, and a pick is held as the pending pick. A held pick
+        // (the new-chat default or an earlier pick) rides into the sheet so the row the chip
+        // names is the checked one once the load lands.
         guard state.needsFirstCreate, !state.isCreatingPickerSession else { return .none }
-        state.modelPicker = ModelPickerFeature.State(sessionID: nil, profile: state.profileName)
+        let heldPick: ModelPickerFeature.State.HeldPick? = state.pendingModelPick.map {
+          ModelPickerFeature.State.HeldPick(providerSlug: $0.providerSlug)
+        }
+        state.modelPicker = ModelPickerFeature.State(
+          sessionID: nil, profile: state.profileName, heldPick: heldPick)
         return .none
 
       case .modelPicker(.presented(.delegate(.sessionRequired))):

@@ -38,7 +38,7 @@ struct ComposerFocusTests {
     }
 
     await store.send(.home(.delegate(.createSession(initialComposerText: nil)))) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil)
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil).applyingNewChatDefaultModel()
         .requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
@@ -69,7 +69,7 @@ struct ComposerFocusTests {
       $0.liveChat = nil
     }
     await store.receive(\.fillLiveChat) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil)
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil).applyingNewChatDefaultModel()
         .requestingComposerFocus()
       $0.slotGeneration = 1
     }
@@ -123,7 +123,7 @@ struct ComposerFocusTests {
     }
 
     await store.send(.launchIntentReceived(.newChat)) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil)
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil).applyingNewChatDefaultModel()
         .requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
@@ -142,7 +142,7 @@ struct ComposerFocusTests {
     await store.send(.onboarding(.delegate(.connected(connection)))) {
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil)
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil).applyingNewChatDefaultModel()
         .requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
@@ -339,7 +339,7 @@ struct ComposerFocusTests {
     }
 
     await store.send(.launchIntentReceived(.newChatWithDictation)) {
-      var chat = ChatFeature.State(connection: self.connection, profileName: nil)
+      var chat = ChatFeature.State(connection: self.connection, profileName: nil).applyingNewChatDefaultModel()
       chat.pendingLaunchAction = .dictation
       $0.liveChat = chat
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
@@ -414,7 +414,7 @@ struct ComposerFocusTests {
     }
 
     await store.send(.launchIntentReceived(.newChat)) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil)
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil).applyingNewChatDefaultModel()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
     #expect(store.state.liveChat?.composerFocusToken == nil)
@@ -434,7 +434,7 @@ struct ComposerFocusTests {
     ) {
       $0.liveChat = ChatFeature.State(
         connection: self.connection, profileName: nil, composerText: PushSetup.installPrompt
-      ).requestingComposerFocus()
+      ).applyingNewChatDefaultModel().requestingComposerFocus()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
     #expect(store.state.liveChat?.isPristineNewChat == false)

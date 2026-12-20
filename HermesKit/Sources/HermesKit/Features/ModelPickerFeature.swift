@@ -47,6 +47,23 @@ public struct ModelPickerFeature {
     /// Internal bookkeeping.
     var pendingProviderPick: PendingProviderPick?
 
+    /// The provider slug of a model pick the chat already holds for its first send (r11):
+    /// the fork's default new-chat model, or a pick made before this sheet was last opened.
+    /// The session-less `model.options` payload names the profile's own model, so the loaded
+    /// options take this provider as their current one and the row the chip names is the
+    /// checked one. Nil when no pick is held, leaving the payload's provider alone.
+    public var heldPick: HeldPick?
+
+    /// A held pre-send pick's provider. The slug is nil when the pick came without a provider
+    /// section, the same model-only fallback a row tap without a slug uses.
+    public struct HeldPick: Equatable, Sendable {
+      public var providerSlug: String?
+
+      public init(providerSlug: String?) {
+        self.providerSlug = providerSlug
+      }
+    }
+
     public var isLoading: Bool { options == nil && error == nil }
 
     public init(
@@ -56,7 +73,8 @@ public struct ModelPickerFeature {
       error: String? = nil,
       applyError: String? = nil,
       collapsedProviders: Set<String> = [],
-      favorites: [FavoriteModel] = []
+      favorites: [FavoriteModel] = [],
+      heldPick: HeldPick? = nil
     ) {
       self.sessionID = sessionID
       self.profile = profile
@@ -65,6 +83,7 @@ public struct ModelPickerFeature {
       self.applyError = applyError
       self.collapsedProviders = collapsedProviders
       self.favorites = favorites
+      self.heldPick = heldPick
       self.pendingProviderPick = nil
     }
 
@@ -154,6 +173,11 @@ public struct ModelPickerFeature {
         return .send(.delegate(.reasoningSelected(effort)))
 
       case let .modelOptionsResponse(.success(options)):
+        var options = options
+        // The chat's held pre-send pick is the selection the chip shows; the session-less
+        // payload reports the profile's own model instead, so take the pick's provider as the
+        // current one. The layout then checks the picked row and scrolls to it.
+        if let heldPick = state.heldPick { options.currentProvider = heldPick.providerSlug }
         state.options = options
         return .none
 

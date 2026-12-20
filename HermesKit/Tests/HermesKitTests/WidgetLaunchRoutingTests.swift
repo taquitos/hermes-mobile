@@ -332,7 +332,7 @@ struct WidgetLaunchRoutingTests {
     }
 
     await store.send(.launchIntentReceived(intent)) {
-      var chat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      var chat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").applyingNewChatDefaultModel()
       chat.pendingLaunchAction = intent.launchAction
       $0.liveChat = chat
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
@@ -391,7 +391,7 @@ struct WidgetLaunchRoutingTests {
     }
 
     await store.send(.launchIntentReceived(intent)) {
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").applyingNewChatDefaultModel()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
   }
@@ -411,7 +411,7 @@ struct WidgetLaunchRoutingTests {
       $0.autoConnecting = false
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
-      var chat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      var chat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").applyingNewChatDefaultModel()
       chat.pendingLaunchAction = intent.launchAction
       $0.liveChat = chat
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
@@ -451,7 +451,7 @@ struct WidgetLaunchRoutingTests {
     await store.send(.onboarding(.delegate(.connected(connection)))) {
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").applyingNewChatDefaultModel()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
     // #187: focus is judged on the INTENT, not on the action actually passed — a dropped
@@ -570,7 +570,7 @@ struct WidgetLaunchRoutingTests {
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
       $0.pendingLaunchIntentServerURL = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").applyingNewChatDefaultModel()
       $0.slotGeneration = 1
     }
     #expect(store.state.path.isEmpty)
@@ -591,7 +591,7 @@ struct WidgetLaunchRoutingTests {
     await store.send(.onboarding(.delegate(.connected(connection)))) {
       $0.home = SessionListFeature.State(connection: self.connection)
       $0.pendingLaunchIntent = nil
-      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "")
+      $0.liveChat = ChatFeature.State(connection: self.connection, profileName: nil, composerText: "").applyingNewChatDefaultModel()
       $0.path = StackState([ChatScreen.State(sessionKey: nil)])
     }
   }

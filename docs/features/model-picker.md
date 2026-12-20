@@ -61,6 +61,20 @@ the chat creates the session (`.pickerSessionCreated`, the same bookkeeping as a
 pending picks flushed) and hands the sheet the id (`.sessionCreated`), which reloads scoped to
 it. That chip tap is the only pre-send path that creates a session early.
 
+### New-chat default model (fork)
+
+Every new chat starts on the fork's model instead of a blank chip. `AppFeature.newChat` builds
+each new-chat slot (New session, the regular-width seat, a profile reseat) and calls
+`ChatFeature.State.applyingNewChatDefaultModel()`, which sets `model` to `GLM-5.3-Flash-EXL3`
+and holds `pendingModelPick` for `fruitfly3-glm` (`ChatFeature.State.newChatDefaultModel`).
+Nothing goes on the wire at open: the pick is written with the first send's `config.set`,
+exactly like a manual pre-send pick, and the `--provider` value keeps that write session-only,
+so the profile's default model stays what the TUI and other surfaces use. Resumed sessions,
+branches, and a chat that already has a model or a held pick are never seeded. While a held
+pick is the chip's selection, the session-less `model.options` payload still reports the
+profile's own model, so `ModelPickerFeature.State.heldPick` carries the pick's provider into
+the loaded options and the sheet checks the picked row.
+
 ### Who owns what
 
 - **`ModelPickerFeature`** owns only the sheet's own state: the `model.options` load

@@ -47,11 +47,8 @@ public struct ModelPickerFeature {
     /// Internal bookkeeping.
     var pendingProviderPick: PendingProviderPick?
 
-    /// The provider slug of a model pick the chat already holds for its first send (r11):
-    /// the fork's default new-chat model, or a pick made before this sheet was last opened.
-    /// The session-less `model.options` payload names the profile's own model, so the loaded
-    /// options take this provider as their current one and the row the chip names is the
-    /// checked one. Nil when no pick is held, leaving the payload's provider alone.
+    /// A choice made in this chat before the first send. Without a choice, the picker
+    /// shows the selected profile's current provider and model.
     public var heldPick: HeldPick?
 
     /// A held pre-send pick's provider. The slug is nil when the pick came without a provider
@@ -174,9 +171,7 @@ public struct ModelPickerFeature {
 
       case let .modelOptionsResponse(.success(options)):
         var options = options
-        // The chat's held pre-send pick is the selection the chip shows; the session-less
-        // payload reports the profile's own model instead, so take the pick's provider as the
-        // current one. The layout then checks the picked row and scrolls to it.
+        // A manual pick stays checked even while the server still reports the profile default.
         if let heldPick = state.heldPick { options.currentProvider = heldPick.providerSlug }
         state.options = options
         return .none

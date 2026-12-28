@@ -2027,9 +2027,8 @@ public struct AppFeature {
   /// A fresh new chat under the list's connection and currently-selected profile — the ONE
   /// construction behind every new-chat fill ("new session", the regular-width detail seat
   /// on list appearance / layout change / post-archive-delete refill), so they cannot drift.
-  /// Every new chat starts on the fork's default model (GLM): the chip shows it at once and
-  /// the first send writes it for that session only. Resumed sessions never pass through
-  /// here, so they keep their own saved model.
+  /// Leave the first model choice to the selected profile. A manual pick before the
+  /// first send belongs to this chat and still takes precedence over that default.
   private func newChat(
     for home: SessionListFeature.State, composerText: String = ""
   ) -> ChatFeature.State {
@@ -2037,7 +2036,7 @@ public struct AppFeature {
       connection: home.connection,
       profileName: home.scopedProfileName,
       composerText: composerText
-    ).applyingNewChatDefaultModel()
+    )
   }
 
   /// Seat the detail column when it would otherwise be blank (landing on a fresh list,

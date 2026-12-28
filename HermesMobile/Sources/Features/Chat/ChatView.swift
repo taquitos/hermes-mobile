@@ -115,8 +115,9 @@ struct ChatView: View {
       ToolbarItem(placement: .topBarTrailing) {
         // A separate view, not an inline `Menu`: this body re-runs on every streaming
         // event, and an inline menu was rebuilt (and its toolbar button re-animated) each
-        // time — the #82 flicker loop. `ChatMenuButton` observes only its own two fields.
-        ChatMenuButton(store: store)
+        // time. The review button watches the session and turn lifecycle, while
+        // ChatMenuButton still reads only its own fields.
+        ClassificationReviewButton(store: store)
       }
     }
     .alert("Rename session", isPresented: renameBinding) {
